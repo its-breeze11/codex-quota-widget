@@ -68,6 +68,7 @@ enum LocalTodayUsageReader {
         defer { try? handle.close() }
 
         var buffer = Data()
+        var skippingLine = false
         var total: Int64 = 0
         var foundTokenEvent = false
         var previousCumulativeTotal: Int64?
@@ -105,21 +106,52 @@ enum LocalTodayUsageReader {
         while true {
             let chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
             guard !chunk.isEmpty else { break }
-            buffer.append(chunk)
-
-            while let newline = buffer.firstIndex(of: 0x0A) {
-                guard buffer.distance(from: buffer.startIndex, to: newline) <= maximumLineBytes else {
-                    throw ReadError.lineTooLarge
+            var start = chunk.startIndex
+            while start < chunk.endIndex {
+                let newline = chunk[start...].firstIndex(of: 0x0A)
+                let end = newline ?? chunk.endIndex
+                if !skippingLine {
+                    let fragment = chunk[start..<end]
+                    let available = maximumLineBytes - buffer.count
+                    buffer.append(contentsOf: fragment.prefix(available))
+                    if fragment.count > available {
+                        guard isNonTokenRecordHeader(buffer) else { throw ReadError.lineTooLarge }
+                        buffer.removeAll()
+                        skippingLine = true
+                    }
                 }
-                let line = Data(buffer[..<newline])
-                buffer.removeSubrange(...newline)
-                if !line.isEmpty { try consume(line) }
+                guard let newline else { break }
+                if !buffer.isEmpty { try consume(buffer) }
+                buffer.removeAll(keepingCapacity: true)
+                skippingLine = false
+                start = chunk.index(after: newline)
             }
-            guard buffer.count <= maximumLineBytes else { throw ReadError.lineTooLarge }
         }
         if !buffer.isEmpty { try consume(buffer) }
 
         return (total, foundTokenEvent)
+    }
+
+    /// Codex writes the discriminators near the start of the JSONL envelope.
+    /// Close a bounded prefix as a JSON object to verify the actual key path.
+    /// A nested or quoted "type" in arbitrary content cannot classify the record.
+    private static func isNonTokenRecordHeader(_ line: Data) -> Bool {
+        let header = line.prefix(4096)
+        let decoder = JSONDecoder()
+        for boundary in header.indices where header[boundary] == 0x2C || header[boundary] == 0x7D {
+            var candidate = Data(header[..<boundary])
+            // Close the root, or close payload followed by the root.
+            for _ in 0..<2 {
+                candidate.append(0x7D)
+                guard let event = try? decoder.decode(TokenCountEvent.self, from: candidate),
+                      let type = event.type, !type.isEmpty else { continue }
+                if type != "event_msg" { return true }
+                if let subtype = event.payload?.type, !subtype.isEmpty {
+                    return subtype != "token_count"
+                }
+            }
+        }
+        return false
     }
 }
 

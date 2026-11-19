@@ -97,6 +97,30 @@ final class LocalUsageReaderTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), before)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["a.jsonl"])
     }
+    func testOversizedNonTokenRecordsPreserveBaselineAndResumeAfterNewline() throws {
+        let padding = String(repeating: "x", count: 150_000)
+        let compacted = #"{"ordinal":1,"type":"compacted","payload":{"text":"\#(padding)"}}"#
+        let message = #"{"type":"event_msg","payload":{"type":"agent_message","text":"\#(padding)"}}"#
+        try file("a.jsonl", [
+            event("2031-01-01T23:59:00Z", 100), compacted, message,
+            event("2031-01-02T00:01:00Z", 108), compacted,
+        ], newline: false)
+        XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root, maximumLineBytes: 512), 8)
+    }
+
+    func testOversizedPossibleTokenRecordCannotBeClassifiedByNestedOrQuotedType() throws {
+        let padding = String(repeating: "x", count: 2_000)
+        let headers = [
+            #"{"payload":{"extra":{"type":"compacted"}},"type":"event_msg","padding":""#,
+            #"{"note":"\"type\":\"compacted\"","padding":""#,
+            #"{"type":"event_msg","payload":{"type":"token_count"},"padding":""#,
+        ]
+        for header in headers {
+            try file("a.jsonl", [event("2031-01-02T00:01:00Z", 8), header + padding + #""}"#])
+            XCTAssertNil(LocalTodayUsageReader.usage(for: "2031-01-02", in: root, maximumLineBytes: 512))
+        }
+    }
+
     func testUnreadableRegularFileMakesWholeScanUnavailableAndRecovers() throws {
         try file("a.jsonl", [event("2031-01-02T00:00:00Z", 10)])
         try file("b.jsonl", [event("2031-01-02T00:00:00Z", 20)])

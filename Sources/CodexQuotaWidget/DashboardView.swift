@@ -245,14 +245,27 @@ private struct FloatingQuotaBall: View {
             if let remaining = viewModel.primaryRemainingPercent {
                 LiquidGlassSphere(
                     level: CGFloat(remaining) / 100,
-                    label: "\(remaining)%",
                     baseColor: QuotaProgressColors.color(for: remaining)
                 )
+                .overlay {
+                    VStack(spacing: 4) {
+                        Text("\(remaining)%")
+                            .font(.system(size: 16, weight: .bold, design: .rounded))
+                        Text(viewModel.todayLocalTokens?.millionTokenNumber ?? "--")
+                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                            .frame(maxWidth: 46)
+                    }
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.55), radius: 1, y: 1)
+                }
             } else if viewModel.isRefreshing || viewModel.isInstallingCLI {
-                LiquidGlassSphere(level: 0.18, label: nil, baseColor: UsagePalette.blue)
+                LiquidGlassSphere(level: 0.18, baseColor: UsagePalette.blue)
                     .overlay { ProgressView().controlSize(.small).tint(.white) }
             } else {
-                LiquidGlassSphere(level: 0.12, label: nil, baseColor: UsagePalette.blue)
+                LiquidGlassSphere(level: 0.12, baseColor: UsagePalette.blue)
                     .overlay {
                         Image(systemName: "gauge.with.dots.needle.33percent")
                             .font(.system(size: 18, weight: .semibold))
@@ -430,7 +443,6 @@ private struct FrostedTrack: NSViewRepresentable {
 
 private struct LiquidGlassSphere: View {
     let level: CGFloat
-    let label: String?
     let baseColor: Color
 
     var body: some View {
@@ -479,14 +491,6 @@ private struct LiquidGlassSphere: View {
                     ),
                     lineWidth: 1.2
                 )
-
-            if let label {
-                Text(label)
-                    .font(.system(size: 16, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.55), radius: 1, y: 1)
-            }
         }
     }
 }

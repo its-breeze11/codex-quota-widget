@@ -57,6 +57,15 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(Int64(3_321_751_708).millionTokenCount, "3322M")
     }
 
+    func testMillionTokenNumberForFloatingBall() {
+        XCTAssertEqual(Int64(0).millionTokenNumber, "0.00")
+        XCTAssertEqual(Int64(3_280_000).millionTokenNumber, "3.28")
+        XCTAssertEqual(Int64(10_000_000).millionTokenNumber, "10.0")
+        XCTAssertEqual(Int64(32_800_000).millionTokenNumber, "32.8")
+        XCTAssertEqual(Int64(100_000_000).millionTokenNumber, "100")
+        XCTAssertEqual(Int64(328_000_000).millionTokenNumber, "328")
+    }
+
     func testDailyUsageUsesUTCDayKeys() {
         XCTAssertEqual(
             DailyUsageBucket.utcDayKey(for: Date(timeIntervalSince1970: 0)),

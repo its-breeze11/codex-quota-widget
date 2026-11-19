@@ -312,15 +312,19 @@ struct DashboardSnapshot: Equatable {
 
 extension Int64 {
     var millionTokenCount: String {
+        millionTokenNumber + "M"
+    }
+
+    var millionTokenNumber: String {
         let millions = Double(self) / 1_000_000
         let magnitude = abs(millions)
         if magnitude >= 100 {
-            return String(format: "%.0fM", millions)
+            return String(format: "%.0f", millions)
         }
         if magnitude >= 10 {
-            return String(format: "%.1fM", millions)
+            return String(format: "%.1f", millions)
         }
-        return String(format: "%.2fM", millions)
+        return String(format: "%.2f", millions)
     }
 }
 
