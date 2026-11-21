@@ -19,6 +19,41 @@ final class LocalUsageReaderTests: XCTestCase {
             ])
         XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 58)
     }
+    func testForkFirstCountExcludesParentAndKeepsCumulativeBaseline() throws {
+        let fork = #"{"type":"session_meta","payload":{"forked_from_id":"parent"}}"#
+        let records = [
+            event("2031-01-02T00:00:00Z", 103, last: 3),
+            event("2031-01-02T00:01:00Z", 103, last: 3),
+            event("2031-01-02T00:02:00Z", 108),
+            event("2031-01-02T00:03:00Z", 2),
+        ]
+        try file("a.jsonl", [fork] + records)
+        XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 10)
+        for header in [#"{"type":"session_meta","payload":{}}"#,
+                       #"{"type":"session_meta","payload":{"forked_from_id":""}}"#,
+                       #"{"type":"response_item","payload":{"forked_from_id":"parent"}}"#] {
+            try file("a.jsonl", [header] + records)
+            XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 110)
+        }
+    }
+
+    func testForkWithUnusableFirstIncrementOnlyAffectsItsOwnDay() throws {
+        let fork = #"{"type":"session_meta","payload":{"forked_from_id":"parent"}}"#
+        for last: Int64? in [nil, -1, 101] {
+            try file("a.jsonl", [fork, event("2031-01-01T23:59:00Z", 100, last: last),
+                                 event("2031-01-02T00:01:00Z", 107, last: 1)])
+            XCTAssertNil(LocalTodayUsageReader.usage(for: "2031-01-01", in: root))
+            XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 7)
+        }
+    }
+
+    func testOversizedSessionMetadataCanConfirmForkBeforeDiscardingTail() throws {
+        let text = String(repeating: "x", count: 3000)
+        let header = #"{"type":"session_meta","payload":{"forked_from_id":"parent","padding":"\#(text)"}}"#
+        try file("a.jsonl", [header, event("2031-01-02T00:00:00Z", 100, last: 0)])
+        XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root, maximumLineBytes: 512), 0)
+    }
+
     func testOffsetTimestampsAreAssignedToUTCDate() throws {
         try file(
             "a.jsonl",
@@ -146,11 +181,13 @@ final class LocalUsageReaderTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(), ["a.jsonl", "b.jsonl"])
     }
 
-    private func event(_ timestamp: String, _ count: Int64) -> String {
+    private func event(_ timestamp: String, _ count: Int64, last: Int64? = nil) -> String {
+        var info = ["total_token_usage": ["total_tokens": count]]
+        if let last { info["last_token_usage"] = ["total_tokens": last] }
         let object: [String: Any] = [
             "timestamp": timestamp, "type": "event_msg",
             "payload": [
-                "type": "token_count", "info": ["total_token_usage": ["total_tokens": count]],
+                "type": "token_count", "info": info,
             ],
         ]
         return String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self)

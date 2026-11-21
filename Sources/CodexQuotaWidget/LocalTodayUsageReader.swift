@@ -1,6 +1,6 @@
 import Foundation
 
-/// Reads only timestamp and aggregate token counters from local Codex session logs.
+/// Reads session fork metadata, timestamps and aggregate token counters from local Codex logs.
 /// This is deliberately separate from account history: it represents the current UTC
 /// day on this machine and is replaced by Codex's archived value after the day closes.
 enum LocalTodayUsageReader {
@@ -57,9 +57,9 @@ enum LocalTodayUsageReader {
     }
 
     /// Session records can contain prompt and response text. Read them in small
-    /// chunks and decode only token-count events; raw session content is never
+    /// chunks and decode only fields used for accounting; raw session content is never
     /// retained beyond the current line or written by this widget.
-    private enum ReadError: Error { case counterOverflow, lineTooLarge }
+    private enum ReadError: Error { case counterOverflow, lineTooLarge, invalidFirstForkUsage }
 
     private static func readUsage(
         from fileURL: URL, for day: String, maximumLineBytes: Int
@@ -72,6 +72,7 @@ enum LocalTodayUsageReader {
         var total: Int64 = 0
         var foundTokenEvent = false
         var previousCumulativeTotal: Int64?
+        var isFork = false
 
         let fractionalTimestamp = ISO8601DateFormatter()
         fractionalTimestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -79,8 +80,12 @@ enum LocalTodayUsageReader {
         wholeTimestamp.formatOptions = [.withInternetDateTime]
 
         func consume(_ line: Data) throws {
+            guard let event = try? JSONDecoder().decode(TokenCountEvent.self, from: line) else { return }
+            if event.identifiesFork {
+                isFork = true
+                return
+            }
             guard
-                let event = try? JSONDecoder().decode(TokenCountEvent.self, from: line),
                 event.type == "event_msg",
                 event.payload?.type == "token_count",
                 let timestamp = event.timestamp,
@@ -92,9 +97,17 @@ enum LocalTodayUsageReader {
             }
 
             if DailyUsageBucket.utcDayKey(for: date) == day {
-                let delta = previousCumulativeTotal.map {
-                    cumulativeTotal >= $0 ? cumulativeTotal - $0 : cumulativeTotal
-                } ?? cumulativeTotal
+                let delta: Int64
+                if let previousCumulativeTotal {
+                    delta = cumulativeTotal >= previousCumulativeTotal ? cumulativeTotal - previousCumulativeTotal : cumulativeTotal
+                } else if isFork {
+                    // The first cumulative value includes usage inherited from the parent.
+                    guard let last = event.payload?.info?.lastTokenUsage?.totalTokens,
+                          (0...cumulativeTotal).contains(last) else { throw ReadError.invalidFirstForkUsage }
+                    delta = last
+                } else {
+                    delta = cumulativeTotal
+                }
                 let (next, overflow) = total.addingReportingOverflow(delta)
                 guard !overflow else { throw ReadError.counterOverflow }
                 total = next
@@ -115,7 +128,8 @@ enum LocalTodayUsageReader {
                     let available = maximumLineBytes - buffer.count
                     buffer.append(contentsOf: fragment.prefix(available))
                     if fragment.count > available {
-                        guard isNonTokenRecordHeader(buffer) else { throw ReadError.lineTooLarge }
+                        guard let header = nonTokenRecordHeader(buffer) else { throw ReadError.lineTooLarge }
+                        if header.identifiesFork { isFork = true }
                         buffer.removeAll()
                         skippingLine = true
                     }
@@ -135,9 +149,10 @@ enum LocalTodayUsageReader {
     /// Codex writes the discriminators near the start of the JSONL envelope.
     /// Close a bounded prefix as a JSON object to verify the actual key path.
     /// A nested or quoted "type" in arbitrary content cannot classify the record.
-    private static func isNonTokenRecordHeader(_ line: Data) -> Bool {
+    private static func nonTokenRecordHeader(_ line: Data) -> TokenCountEvent? {
         let header = line.prefix(4096)
         let decoder = JSONDecoder()
+        var sessionHeader: TokenCountEvent?
         for boundary in header.indices where header[boundary] == 0x2C || header[boundary] == 0x7D {
             var candidate = Data(header[..<boundary])
             // Close the root, or close payload followed by the root.
@@ -145,13 +160,19 @@ enum LocalTodayUsageReader {
                 candidate.append(0x7D)
                 guard let event = try? decoder.decode(TokenCountEvent.self, from: candidate),
                       let type = event.type, !type.isEmpty else { continue }
-                if type != "event_msg" { return true }
+                if type == "session_meta" {
+                    // Fork metadata affects the first counter. Keep looking through the prefix.
+                    if event.identifiesFork { return event }
+                    sessionHeader = event
+                    continue
+                }
+                if type != "event_msg" { return event }
                 if let subtype = event.payload?.type, !subtype.isEmpty {
-                    return subtype != "token_count"
+                    return subtype == "token_count" ? nil : event
                 }
             }
         }
-        return false
+        return sessionHeader
     }
 }
 
@@ -160,16 +181,35 @@ private struct TokenCountEvent: Decodable {
     let type: String?
     let payload: Payload?
 
+    var identifiesFork: Bool {
+        type == "session_meta" && payload?.forkedFromID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
     struct Payload: Decodable {
         let type: String?
         let info: Info?
+        let forkedFromID: String?
+
+        enum CodingKeys: String, CodingKey {
+            case type, info
+            case forkedFromID = "forked_from_id"
+        }
     }
 
     struct Info: Decodable {
         let totalTokenUsage: TokenUsage?
+        let lastTokenUsage: TokenUsage?
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            totalTokenUsage = try fields.decodeIfPresent(TokenUsage.self, forKey: .totalTokenUsage)
+            // An unusable last count matters only for a fork's first event on the requested day.
+            lastTokenUsage = try? fields.decode(TokenUsage.self, forKey: .lastTokenUsage)
+        }
 
         enum CodingKeys: String, CodingKey {
             case totalTokenUsage = "total_token_usage"
+            case lastTokenUsage = "last_token_usage"
         }
     }
 
