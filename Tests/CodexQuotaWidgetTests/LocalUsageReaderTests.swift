@@ -19,6 +19,29 @@ final class LocalUsageReaderTests: XCTestCase {
             ])
         XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 58)
     }
+    func testBeijingMidnightAndUTCMidnightProduceSeparateTotals() throws {
+        let records = [
+            event("2031-01-01T15:59:59Z", 100),
+            event("2031-01-02T00:00:00+08:00", 105),
+            event("2031-01-02T07:59:59+08:00", 112),
+        ]
+        let clock = ISO8601DateFormatter()
+        try file("a.jsonl", records)
+        let early = LocalTodayUsageReader.usage(asOf: try XCTUnwrap(clock.date(from: "2031-01-02T07:59:59+08:00")), in: root)
+        XCTAssertEqual(early.beijing, 12)
+        XCTAssertEqual(early.utc, 112)
+
+        let boundary = try XCTUnwrap(clock.date(from: "2031-01-02T08:00:00+08:00"))
+        let noUTCEvent = LocalTodayUsageReader.usage(asOf: boundary, in: root)
+        XCTAssertEqual(noUTCEvent.beijing, 12)
+        XCTAssertNil(noUTCEvent.utc)
+
+        try file("a.jsonl", records + [event("2031-01-02T00:00:00Z", 115)])
+        let morning = LocalTodayUsageReader.usage(asOf: boundary, in: root)
+        XCTAssertEqual(morning.beijing, 15)
+        XCTAssertEqual(morning.utc, 3)
+    }
+
     func testForkFirstCountExcludesParentAndKeepsCumulativeBaseline() throws {
         let fork = #"{"type":"session_meta","payload":{"forked_from_id":"parent"}}"#
         let records = [

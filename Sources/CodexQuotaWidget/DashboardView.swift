@@ -924,7 +924,6 @@ private struct UsageHistoryCard: View {
             UsageCalculationDetailSheet(
                 sevenDayCalculation: sevenDayCalculation,
                 thirtyDayCalculation: thirtyDayCalculation,
-                todayLocalTokens: todayLocalTokens,
                 preferredHeight: detailsSheetHeight
             )
         }
@@ -986,7 +985,7 @@ private struct UsageSummaryMetric: View {
                 .foregroundStyle(accent ? UsagePalette.blue : .primary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .help(accent ? "1d 为这台电脑的实时统计；历史日期使用 Codex 最终数据。" : "按最近完整日数据滚动汇总。")
+        .help(accent ? "1d 从北京时间 00:00 起累计这台电脑的用量。" : "按最近完整日数据滚动汇总。")
     }
 }
 
@@ -1019,7 +1018,6 @@ private struct ChartHoverTooltip: View {
 private struct UsageCalculationDetailSheet: View {
     let sevenDayCalculation: UsageWindowCalculation
     let thirtyDayCalculation: UsageWindowCalculation
-    let todayLocalTokens: Int64?
     let preferredHeight: CGFloat
     @Environment(\.dismiss) private var dismiss
     @State private var selectedDays = 7
@@ -1115,7 +1113,7 @@ private struct UsageCalculationDetailSheet: View {
     }
 
     private func sourceDescription(for bucket: DailyUsageBucket) -> String {
-        if bucket.startDate == DailyUsageBucket.utcDayKey(), todayLocalTokens != nil {
+        if bucket.startDate == DailyUsageBucket.utcDayKey() {
             return "今日 · 本机实时统计"
         }
         return "已结束日 · Codex 最终数据"

@@ -154,7 +154,7 @@ final class DashboardViewModel: ObservableObject {
             let remoteHistory = newSnapshot.usage.dailyUsageBuckets ?? []
             var mergedHistory = remoteHistory
             let currentDay = DailyUsageBucket.utcDayKey(for: newSnapshot.fetchedAt)
-            let localTokens = await LocalTodayUsageReader.usage(for: currentDay)
+            let localTokens = await LocalTodayUsageReader.usage(asOf: newSnapshot.fetchedAt)
 
             if let usageStore {
                 var archivedHistory = try await usageStore.loadAll()
@@ -196,14 +196,14 @@ final class DashboardViewModel: ObservableObject {
             // Today's server bucket can lag. Never archive or display it as final history;
             // use this machine's session-log delta while the UTC day is still in progress.
             mergedHistory.removeAll { $0.startDate == currentDay }
-            if let localTokens {
-                mergedHistory.append(DailyUsageBucket(startDate: currentDay, tokens: localTokens))
+            if let utcTokens = localTokens.utc {
+                mergedHistory.append(DailyUsageBucket(startDate: currentDay, tokens: utcTokens))
                 mergedHistory.sort { $0.startDate < $1.startDate }
             }
 
             snapshot = newSnapshot
             history = mergedHistory
-            todayLocalTokens = localTokens
+            todayLocalTokens = localTokens.beijing
             lastUpdated = newSnapshot.fetchedAt
             errorMessage = nil
         } catch {

@@ -1,37 +1,63 @@
 import Foundation
 
 /// Reads session fork metadata, timestamps and aggregate token counters from local Codex logs.
-/// This is deliberately separate from account history: it represents the current UTC
-/// day on this machine and is replaced by Codex's archived value after the day closes.
+/// One scan supplies both the Beijing daily readout and the UTC history point.
 enum LocalTodayUsageReader {
-    static func usage(for day: String) async -> Int64? {
+    typealias DailyTotals = (beijing: Int64?, utc: Int64?)
+
+    static func usage(asOf date: Date) async -> DailyTotals {
         await Task.detached(priority: .utility) {
-            readUsage(for: day)
+            let directory = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".codex/sessions", isDirectory: true)
+            return usage(asOf: date, in: directory)
         }.value
     }
 
-    private static func readUsage(for day: String) -> Int64? {
-        let sessionsDirectory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codex/sessions", isDirectory: true)
-        return usage(for: day, in: sessionsDirectory)
-    }
-
-    /// Explicit source for isolated callers; the application keeps its default source.
+    /// UTC history lookup for a specific day.
     static func usage(
         for day: String, in sessionsDirectory: URL, maximumLineBytes: Int = 8 * 1024 * 1024
     ) -> Int64? {
-        guard maximumLineBytes > 0 else { return nil }
-        guard DailyUsageBucket.utcDate(for: day) != nil else { return nil }
+        guard let date = DailyUsageBucket.utcDate(for: day) else { return nil }
+        return usage(asOf: date, in: sessionsDirectory, maximumLineBytes: maximumLineBytes).utc
+    }
+
+    private struct DayTotal {
+        let range: Range<Date>
+        private var sum: Int64? = 0
+        private var found = false
+
+        init(containing date: Date, timeZone: TimeZone) {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            let start = calendar.startOfDay(for: date)
+            // Both accounting zones have fixed offsets and 24-hour days.
+            range = start..<start.addingTimeInterval(86_400)
+        }
+
+        var value: Int64? { found ? sum : nil }
+
+        mutating func add(_ delta: Int64?) {
+            found = true
+            guard let delta, let current = sum else { sum = nil; return }
+            let (next, overflow) = current.addingReportingOverflow(delta)
+            sum = overflow ? nil : next
+        }
+    }
+
+    static func usage(
+        asOf date: Date, in sessionsDirectory: URL, maximumLineBytes: Int = 8 * 1024 * 1024
+    ) -> DailyTotals {
+        guard maximumLineBytes > 0 else { return (nil, nil) }
         guard let enumerator = FileManager.default.enumerator(
             at: sessionsDirectory,
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles]
         ) else {
-            return nil
+            return (nil, nil)
         }
 
-        var total: Int64 = 0
-        var foundTokenEvent = false
+        var beijing = DayTotal(containing: date, timeZone: TimeZone(secondsFromGMT: 8 * 3600)!)
+        var utc = DayTotal(containing: date, timeZone: TimeZone(secondsFromGMT: 0)!)
 
         for case let fileURL as URL in enumerator {
             guard
@@ -43,34 +69,28 @@ enum LocalTodayUsageReader {
                 continue
             }
             do {
-                let fileUsage = try readUsage(from: fileURL, for: day, maximumLineBytes: maximumLineBytes)
-                let (next, overflow) = total.addingReportingOverflow(fileUsage.total)
-                guard !overflow else { return nil }
-                total = next
-                foundTokenEvent = foundTokenEvent || fileUsage.foundTokenEvent
+                try readUsage(from: fileURL, maximumLineBytes: maximumLineBytes, beijing: &beijing, utc: &utc)
             } catch {
-                return nil
+                return (nil, nil)
             }
         }
 
-        return foundTokenEvent ? total : nil
+        return (beijing.value, utc.value)
     }
 
     /// Session records can contain prompt and response text. Read them in small
     /// chunks and decode only fields used for accounting; raw session content is never
     /// retained beyond the current line or written by this widget.
-    private enum ReadError: Error { case counterOverflow, lineTooLarge, invalidFirstForkUsage }
+    private enum ReadError: Error { case lineTooLarge }
 
     private static func readUsage(
-        from fileURL: URL, for day: String, maximumLineBytes: Int
-    ) throws -> (total: Int64, foundTokenEvent: Bool) {
+        from fileURL: URL, maximumLineBytes: Int, beijing: inout DayTotal, utc: inout DayTotal
+    ) throws {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
 
         var buffer = Data()
         var skippingLine = false
-        var total: Int64 = 0
-        var foundTokenEvent = false
         var previousCumulativeTotal: Int64?
         var isFork = false
 
@@ -79,7 +99,7 @@ enum LocalTodayUsageReader {
         let wholeTimestamp = ISO8601DateFormatter()
         wholeTimestamp.formatOptions = [.withInternetDateTime]
 
-        func consume(_ line: Data) throws {
+        func consume(_ line: Data) {
             guard let event = try? JSONDecoder().decode(TokenCountEvent.self, from: line) else { return }
             if event.identifiesFork {
                 isFork = true
@@ -96,24 +116,24 @@ enum LocalTodayUsageReader {
                 return
             }
 
-            if DailyUsageBucket.utcDayKey(for: date) == day {
-                let delta: Int64
-                if let previousCumulativeTotal {
-                    delta = cumulativeTotal >= previousCumulativeTotal ? cumulativeTotal - previousCumulativeTotal : cumulativeTotal
-                } else if isFork {
-                    // The first cumulative value includes usage inherited from the parent.
-                    guard let last = event.payload?.info?.lastTokenUsage?.totalTokens,
-                          (0...cumulativeTotal).contains(last) else { throw ReadError.invalidFirstForkUsage }
-                    delta = last
-                } else {
-                    delta = cumulativeTotal
+            defer { previousCumulativeTotal = cumulativeTotal }
+            let inBeijingDay = beijing.range.contains(date)
+            let inUTCDay = utc.range.contains(date)
+            guard inBeijingDay || inUTCDay else { return }
+
+            let delta: Int64?
+            if let previousCumulativeTotal {
+                delta = cumulativeTotal >= previousCumulativeTotal ? cumulativeTotal - previousCumulativeTotal : cumulativeTotal
+            } else if isFork {
+                // The first cumulative value includes usage inherited from the parent.
+                delta = event.payload?.info?.lastTokenUsage?.totalTokens.flatMap {
+                    (0...cumulativeTotal).contains($0) ? $0 : nil
                 }
-                let (next, overflow) = total.addingReportingOverflow(delta)
-                guard !overflow else { throw ReadError.counterOverflow }
-                total = next
-                foundTokenEvent = true
+            } else {
+                delta = cumulativeTotal
             }
-            previousCumulativeTotal = cumulativeTotal
+            if inBeijingDay { beijing.add(delta) }
+            if inUTCDay { utc.add(delta) }
         }
 
         while true {
@@ -135,15 +155,13 @@ enum LocalTodayUsageReader {
                     }
                 }
                 guard let newline else { break }
-                if !buffer.isEmpty { try consume(buffer) }
+                if !buffer.isEmpty { consume(buffer) }
                 buffer.removeAll(keepingCapacity: true)
                 skippingLine = false
                 start = chunk.index(after: newline)
             }
         }
-        if !buffer.isEmpty { try consume(buffer) }
-
-        return (total, foundTokenEvent)
+        if !buffer.isEmpty { consume(buffer) }
     }
 
     /// Codex writes the discriminators near the start of the JSONL envelope.
