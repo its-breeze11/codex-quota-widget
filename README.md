@@ -30,7 +30,7 @@ SQLite 每批合并在同一事务中完成，失败时回滚该批；无效日�
 ## 隐私与安全
 
 - 应用不读取、复制、保存或上传 Codex 登录令牌，也不包含遥测、分析 SDK 或自建网络请求。
-- 为补齐“今日”实时用量，应用会流式扫描 `~/.codex/sessions` 内的 `.jsonl` 会话记录，只解析 `token_count` 事件；提示词、响应正文和其他事件不会被保存或上传。
+- 为补齐“今日”实时用量，应用会流式扫描 `~/.codex/sessions` 和 `~/.codex/archived_sessions` 内的 `.jsonl` 会话记录，同一份日志归档前后只计一次，只解析 `token_count` 事件；提示词、响应正文和其他事件不会被保存或上传。
 - 本地 SQLite 仅保存日期、聚合 Token 数和同步时间：`~/Library/Application Support/CodexQuotaWidget/usage.sqlite3`。
 - 本机开发可将上述 `CodexQuotaWidget` 目录整体迁到本仓库 `data/usage/`，原位置保留指向该目录的符号链接。必须先退出所有应用实例、确认没有数据库连接，使用 SQLite backup API 做一致性备份，再整体移动目录（包括 WAL/SHM）。重启后确认连接解析到新目录；不要单独复制活动库或保留两份可写库。`data/`（含备份）不进入 Git。仓库移动时需同步更新链接，打包程序与独立安装的默认路径不变。
 - 额度和历史数据由本机 Codex CLI 的只读 App Server 方法返回。请只在你信任本机 Codex 安装和本地用户目录权限的设备上运行。

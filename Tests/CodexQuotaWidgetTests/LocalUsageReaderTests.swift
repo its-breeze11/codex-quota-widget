@@ -19,6 +19,39 @@ final class LocalUsageReaderTests: XCTestCase {
             ])
         XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 58)
     }
+    func testArchiveMoveCountsEachRolloutSegmentOnceInBothWindows() throws {
+        let active = root.appendingPathComponent("sessions")
+        let archive = root.appendingPathComponent("archived_sessions")
+        let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2031-01-02T10:00:00Z"))
+        let segment = "rollout-2031-01-01T23-59-00-00000000-0000-4000-8000-000000000001"
+        let activePath = "sessions/2031/01/01/"
+        try FileManager.default.createDirectory(atPath: root.appendingPathComponent(activePath).path,
+                                                withIntermediateDirectories: true)
+        let meta = #"{"type":"session_meta","payload":{"id":"synthetic-session"}}"#
+        try file(activePath + segment + ".jsonl", [meta, event("2031-01-01T23:59:00Z", 10)])
+        try file(activePath + segment + "_1.jsonl", [meta, event("2031-01-02T00:01:00Z", 7)])
+
+        func check(_ beijing: Int64, _ utc: Int64) {
+            let totals = LocalTodayUsageReader.usage(asOf: date, in: active, archivedDirectory: archive)
+            XCTAssertEqual(totals.beijing, beijing)
+            XCTAssertEqual(totals.utc, utc)
+        }
+        check(17, 7) // Archive directory does not yet exist.
+        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent(activePath + segment + ".jsonl")
+        let target = archive.appendingPathComponent(segment + ".jsonl")
+        try FileManager.default.copyItem(at: source, to: target)
+        check(17, 7)
+        try file("archived_sessions/" + segment + ".jsonl",
+                 [meta, event("2031-01-01T23:59:00Z", 10), event("2031-01-02T00:02:00Z", 14)])
+        check(21, 11) // Prefer the complete copy when both names are visible.
+        try FileManager.default.removeItem(at: source)
+        check(21, 11)
+        try FileManager.default.moveItem(at: root.appendingPathComponent(activePath + segment + "_1.jsonl"),
+                                         to: archive.appendingPathComponent(segment + "_1.jsonl"))
+        check(21, 11)
+    }
+
     func testBeijingMidnightAndUTCMidnightProduceSeparateTotals() throws {
         let records = [
             event("2031-01-01T15:59:59Z", 100),

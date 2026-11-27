@@ -7,9 +7,9 @@ enum LocalTodayUsageReader {
 
     static func usage(asOf date: Date) async -> DailyTotals {
         await Task.detached(priority: .utility) {
-            let directory = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".codex/sessions", isDirectory: true)
-            return usage(asOf: date, in: directory)
+            let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
+            return usage(asOf: date, in: home.appendingPathComponent("sessions"),
+                         archivedDirectory: home.appendingPathComponent("archived_sessions"))
         }.value
     }
 
@@ -45,37 +45,82 @@ enum LocalTodayUsageReader {
     }
 
     static func usage(
-        asOf date: Date, in sessionsDirectory: URL, maximumLineBytes: Int = 8 * 1024 * 1024
+        asOf date: Date, in sessionsDirectory: URL, archivedDirectory: URL? = nil,
+        maximumLineBytes: Int = 8 * 1024 * 1024
     ) -> DailyTotals {
         guard maximumLineBytes > 0 else { return (nil, nil) }
-        guard let enumerator = FileManager.default.enumerator(
-            at: sessionsDirectory,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return (nil, nil)
-        }
-
-        var beijing = DayTotal(containing: date, timeZone: TimeZone(secondsFromGMT: 8 * 3600)!)
-        var utc = DayTotal(containing: date, timeZone: TimeZone(secondsFromGMT: 0)!)
-
-        for case let fileURL as URL in enumerator {
-            guard
-                fileURL.pathExtension == "jsonl",
-                let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-                values.isRegularFile == true,
-                values.isSymbolicLink != true
-            else {
-                continue
-            }
+        // A rollout can move after enumeration but before open. Retry with fresh
+        // totals so previously processed files are never added a second time.
+        for attempt in 0..<2 {
             do {
-                try readUsage(from: fileURL, maximumLineBytes: maximumLineBytes, beijing: &beijing, utc: &utc)
+                let files = try rolloutFiles(in: sessionsDirectory, archivedDirectory: archivedDirectory)
+                var beijing = DayTotal(containing: date, timeZone: TimeZone(secondsFromGMT: 8 * 3600)!)
+                var utc = DayTotal(containing: date, timeZone: TimeZone(secondsFromGMT: 0)!)
+                for file in files {
+                    let handle = try openRollout(file, archivedDirectory: archivedDirectory)
+                    defer { try? handle.close() }
+                    try readUsage(from: handle, maximumLineBytes: maximumLineBytes, beijing: &beijing, utc: &utc)
+                }
+                return (beijing.value, utc.value)
+            } catch let error as CocoaError where attempt == 0 && error.isMissingRollout {
+                continue
             } catch {
                 return (nil, nil)
             }
         }
+        return (nil, nil)
+    }
 
-        return (beijing.value, utc.value)
+    private static func rolloutFiles(in active: URL, archivedDirectory: URL?) throws -> [URL] {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        var files: [String: (url: URL, size: Int)] = [:]
+        // Enumerate active first: files archived during discovery are then visible in the archive.
+        for directory in [active, archivedDirectory].compactMap({ $0 }) {
+            do {
+                let root = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard root.isSymbolicLink != true, root.isDirectory == true else { continue }
+            } catch CocoaError.fileReadNoSuchFile {
+                continue // Either directory can be absent on a fresh installation.
+            }
+            var enumerationError: Error?
+            guard let enumerator = FileManager.default.enumerator(
+                at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles],
+                errorHandler: { _, error in enumerationError = error; return false }
+            ) else { throw CocoaError(.fileReadUnknown) }
+
+            for case let url as URL in enumerator where url.pathExtension == "jsonl" {
+                let values: URLResourceValues
+                do {
+                    values = try url.resourceValues(forKeys: keys)
+                } catch let error as CocoaError where error.isMissingRollout && directory == active && archivedDirectory != nil {
+                    // A concurrent archive rename is picked up by the second enumeration.
+                    continue
+                }
+                guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                // Codex preserves the rollout filename on archive. Its segment suffix
+                // distinguishes separate logs that share the same session ID.
+                let name = url.lastPathComponent
+                let size = values.fileSize ?? 0
+                if let existing = files[name], existing.size >= size { continue }
+                files[name] = (url, size)
+            }
+            if let enumerationError { throw enumerationError }
+        }
+        return files.values.map(\.url)
+    }
+
+    private static func openRollout(_ file: URL, archivedDirectory: URL?) throws -> FileHandle {
+        do {
+            return try FileHandle(forReadingFrom: file)
+        } catch let error as CocoaError where error.isMissingRollout {
+            guard let archivedDirectory,
+                  try archivedDirectory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true
+            else { throw error }
+            let moved = archivedDirectory.appendingPathComponent(file.lastPathComponent)
+            let values = try moved.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isRegularFile == true, values.isSymbolicLink != true else { throw error }
+            return try FileHandle(forReadingFrom: moved)
+        }
     }
 
     /// Session records can contain prompt and response text. Read them in small
@@ -84,11 +129,8 @@ enum LocalTodayUsageReader {
     private enum ReadError: Error { case lineTooLarge }
 
     private static func readUsage(
-        from fileURL: URL, maximumLineBytes: Int, beijing: inout DayTotal, utc: inout DayTotal
+        from handle: FileHandle, maximumLineBytes: Int, beijing: inout DayTotal, utc: inout DayTotal
     ) throws {
-        let handle = try FileHandle(forReadingFrom: fileURL)
-        defer { try? handle.close() }
-
         var buffer = Data()
         var skippingLine = false
         var previousCumulativeTotal: Int64?
@@ -192,6 +234,10 @@ enum LocalTodayUsageReader {
         }
         return sessionHeader
     }
+}
+
+private extension CocoaError {
+    var isMissingRollout: Bool { code == .fileNoSuchFile || code == .fileReadNoSuchFile }
 }
 
 private struct TokenCountEvent: Decodable {
