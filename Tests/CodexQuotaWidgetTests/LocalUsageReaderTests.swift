@@ -9,16 +9,17 @@ final class LocalUsageReaderTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     }
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
-    func testCumulativeDeltasResetAndDuplicateEvents() throws {
-        try file(
-            "a.jsonl",
-            [
-                event("2031-01-01T23:59:00Z", 100), event("2031-01-02T00:01:00Z", 150),
-                event("2031-01-02T00:02:00Z", 5), event("2031-01-02T00:03:00Z", 5),
-                event("2031-01-02T00:04:00Z", 8),
-            ])
-        XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 58)
+    func testReplayedResponsesAcrossFilesAndCompaction() throws {
+        let first = event("2031-01-02T01:00:00Z", 10, id: "first")
+        let compact = event("2031-01-02T02:00:00Z", 10, id: "compaction")
+        let legacy = #"{"type":"event_msg","timestamp":"2031-01-02T01:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":99999}}}}"#
+        try file("a.jsonl", [legacy])
+        XCTAssertNil(LocalTodayUsageReader.usage(for: "2031-01-02", in: root))
+        try file("a.jsonl", [first, legacy, first])
+        try file("a_1.jsonl", [first, legacy, #"{"type":"compacted","payload":{}}"#, compact])
+        XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 20)
     }
+
     func testArchiveMoveCountsEachRolloutSegmentOnceInBothWindows() throws {
         let active = root.appendingPathComponent("sessions")
         let archive = root.appendingPathComponent("archived_sessions")
@@ -43,8 +44,8 @@ final class LocalUsageReaderTests: XCTestCase {
         try FileManager.default.copyItem(at: source, to: target)
         check(17, 7)
         try file("archived_sessions/" + segment + ".jsonl",
-                 [meta, event("2031-01-01T23:59:00Z", 10), event("2031-01-02T00:02:00Z", 14)])
-        check(21, 11) // Prefer the complete copy when both names are visible.
+                 [meta, event("2031-01-01T23:59:00Z", 10), event("2031-01-02T00:02:00Z", 4)])
+        check(21, 11) // Shared responses in both copies count once.
         try FileManager.default.removeItem(at: source)
         check(21, 11)
         try FileManager.default.moveItem(at: root.appendingPathComponent(activePath + segment + "_1.jsonl"),
@@ -55,8 +56,8 @@ final class LocalUsageReaderTests: XCTestCase {
     func testBeijingMidnightAndUTCMidnightProduceSeparateTotals() throws {
         let records = [
             event("2031-01-01T15:59:59Z", 100),
-            event("2031-01-02T00:00:00+08:00", 105),
-            event("2031-01-02T07:59:59+08:00", 112),
+            event("2031-01-02T00:00:00+08:00", 5),
+            event("2031-01-02T07:59:59+08:00", 7),
         ]
         let clock = ISO8601DateFormatter()
         try file("a.jsonl", records)
@@ -69,45 +70,28 @@ final class LocalUsageReaderTests: XCTestCase {
         XCTAssertEqual(noUTCEvent.beijing, 12)
         XCTAssertNil(noUTCEvent.utc)
 
-        try file("a.jsonl", records + [event("2031-01-02T00:00:00Z", 115)])
+        try file("a.jsonl", records + [event("2031-01-02T00:00:00Z", 3)])
         let morning = LocalTodayUsageReader.usage(asOf: boundary, in: root)
         XCTAssertEqual(morning.beijing, 15)
         XCTAssertEqual(morning.utc, 3)
     }
 
-    func testForkFirstCountExcludesParentAndKeepsCumulativeBaseline() throws {
-        let fork = #"{"type":"session_meta","payload":{"forked_from_id":"parent"}}"#
-        let records = [
-            event("2031-01-02T00:00:00Z", 103, last: 3),
-            event("2031-01-02T00:01:00Z", 103, last: 3),
-            event("2031-01-02T00:02:00Z", 108),
-            event("2031-01-02T00:03:00Z", 2),
-        ]
-        try file("a.jsonl", [fork] + records)
-        XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 10)
-        for header in [#"{"type":"session_meta","payload":{}}"#,
-                       #"{"type":"session_meta","payload":{"forked_from_id":""}}"#,
-                       #"{"type":"response_item","payload":{"forked_from_id":"parent"}}"#] {
-            try file("a.jsonl", [header] + records)
-            XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 110)
-        }
+    func testReplayAcrossMidnightBelongsToOriginalDay() throws {
+        try file("a.jsonl", [event("2031-01-02T00:01:00Z", 70, id: "shared"),
+                             event("2031-01-02T00:02:00Z", 3)])
+        try file("b.jsonl", [event("2031-01-01T23:59:00Z", 70, id: "shared")])
+        XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-01", in: root), 70)
+        XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 3)
     }
 
-    func testForkWithUnusableFirstIncrementOnlyAffectsItsOwnDay() throws {
-        let fork = #"{"type":"session_meta","payload":{"forked_from_id":"parent"}}"#
-        for last: Int64? in [nil, -1, 101] {
-            try file("a.jsonl", [fork, event("2031-01-01T23:59:00Z", 100, last: last),
-                                 event("2031-01-02T00:01:00Z", 107, last: 1)])
+    func testUnidentifiableAndConflictingResponsesInvalidateOnlyTheirDay() throws {
+        for invalid in [event("2031-01-01T12:00:00Z", 11, id: "shared"),
+                        event("2031-01-01T12:00:00Z", 10, id: " ")] {
+            try file("a.jsonl", [event("2031-01-01T11:00:00Z", 10, id: "shared"), invalid,
+                                 event("2031-01-02T00:00:00Z", 3)])
             XCTAssertNil(LocalTodayUsageReader.usage(for: "2031-01-01", in: root))
-            XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 7)
+            XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 3)
         }
-    }
-
-    func testOversizedSessionMetadataCanConfirmForkBeforeDiscardingTail() throws {
-        let text = String(repeating: "x", count: 3000)
-        let header = #"{"type":"session_meta","payload":{"forked_from_id":"parent","padding":"\#(text)"}}"#
-        try file("a.jsonl", [header, event("2031-01-02T00:00:00Z", 100, last: 0)])
-        XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root, maximumLineBytes: 512), 0)
     }
 
     func testOffsetTimestampsAreAssignedToUTCDate() throws {
@@ -115,14 +99,14 @@ final class LocalUsageReaderTests: XCTestCase {
             "a.jsonl",
             [
                 event("2031-01-01T22:00:00Z", 100), event("2031-01-02T00:30:00+01:00", 110),
-                event("2031-01-01T23:45:00-01:00", 130),
+                event("2031-01-01T23:45:00-01:00", 20),
             ])
         XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 20)
     }
     func testFractionalTimestampsAndFinalLineWithoutNewline() throws {
         try file(
             "a.jsonl",
-            [event("2031-01-02T00:01:00.123Z", 1), event("2031-01-02T00:02:00.123456Z", 3)],
+            [event("2031-01-02T00:01:00.123Z", 1), event("2031-01-02T00:02:00.123456Z", 2)],
             newline: false)
         XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 3)
     }
@@ -134,7 +118,7 @@ final class LocalUsageReaderTests: XCTestCase {
                 #"{"type":"response_item","payload":{"text":"synthetic-only"}}"#,
             ])
         XCTAssertNil(LocalTodayUsageReader.usage(for: "2031-01-02", in: root))
-        try file("b.jsonl", [event("2031-01-02T00:02:00Z", 0)])
+        try file("a.jsonl", [event("2031-01-02T00:02:00Z", 0)])
         XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root), 0)
     }
     func testSymlinkHiddenAndOtherExtensionsAreIgnored() throws {
@@ -188,13 +172,13 @@ final class LocalUsageReaderTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), before)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["a.jsonl"])
     }
-    func testOversizedNonTokenRecordsPreserveBaselineAndResumeAfterNewline() throws {
+    func testOversizedNonTokenRecordsResumeAfterNewline() throws {
         let padding = String(repeating: "x", count: 150_000)
         let compacted = #"{"ordinal":1,"type":"compacted","payload":{"text":"\#(padding)"}}"#
         let message = #"{"type":"event_msg","payload":{"type":"agent_message","text":"\#(padding)"}}"#
         try file("a.jsonl", [
             event("2031-01-01T23:59:00Z", 100), compacted, message,
-            event("2031-01-02T00:01:00Z", 108), compacted,
+            event("2031-01-02T00:01:00Z", 8), compacted,
         ], newline: false)
         XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: root, maximumLineBytes: 512), 8)
     }
@@ -202,9 +186,9 @@ final class LocalUsageReaderTests: XCTestCase {
     func testOversizedPossibleTokenRecordCannotBeClassifiedByNestedOrQuotedType() throws {
         let padding = String(repeating: "x", count: 2_000)
         let headers = [
-            #"{"payload":{"extra":{"type":"compacted"}},"type":"event_msg","padding":""#,
+            #"{"payload":{"extra":{"type":"compacted"}},"type":"token_usage_record","padding":""#,
             #"{"note":"\"type\":\"compacted\"","padding":""#,
-            #"{"type":"event_msg","payload":{"type":"token_count"},"padding":""#,
+            #"{"type":"token_usage_record","payload":{"type":"event_msg"},"padding":""#,
         ]
         for header in headers {
             try file("a.jsonl", [event("2031-01-02T00:01:00Z", 8), header + padding + #""}"#])
@@ -237,14 +221,14 @@ final class LocalUsageReaderTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(), ["a.jsonl", "b.jsonl"])
     }
 
-    private func event(_ timestamp: String, _ count: Int64, last: Int64? = nil) -> String {
-        var info = ["total_token_usage": ["total_tokens": count]]
-        if let last { info["last_token_usage"] = ["total_tokens": last] }
+    private func event(_ timestamp: String, _ count: Int64, id: String? = nil) -> String {
         let object: [String: Any] = [
-            "timestamp": timestamp, "type": "event_msg",
+            "timestamp": timestamp, "type": "token_usage_record",
             "payload": [
-                "type": "token_count", "info": info,
-            ],
+                "response_id": id ?? "\(timestamp)/\(count)",
+                "usage": ["total_tokens": count],
+                "thread_token_usage": ["total_tokens": 99999],
+            ] as [String: Any],
         ]
         return String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self)
     }

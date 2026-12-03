@@ -1,6 +1,6 @@
 import Foundation
 
-/// Reads session fork metadata, timestamps and aggregate token counters from local Codex logs.
+/// Counts each response once across all local rollout files.
 /// One scan supplies both the Beijing daily readout and the UTC history point.
 enum LocalTodayUsageReader {
     typealias DailyTotals = (beijing: Int64?, utc: Int64?)
@@ -56,10 +56,28 @@ enum LocalTodayUsageReader {
                 let files = try rolloutFiles(in: sessionsDirectory, archivedDirectory: archivedDirectory)
                 var beijing = DayTotal(containing: date, timeZone: TimeZone(secondsFromGMT: 8 * 3600)!)
                 var utc = DayTotal(containing: date, timeZone: TimeZone(secondsFromGMT: 0)!)
+                var responses: [String: ResponseUsage] = [:]
                 for file in files {
                     let handle = try openRollout(file, archivedDirectory: archivedDirectory)
                     defer { try? handle.close() }
-                    try readUsage(from: handle, maximumLineBytes: maximumLineBytes, beijing: &beijing, utc: &utc)
+                    try readUsage(from: handle, maximumLineBytes: maximumLineBytes) { date, id, tokens in
+                        guard let id, !id.isEmpty else {
+                            if beijing.range.contains(date) { beijing.add(nil) }
+                            if utc.range.contains(date) { utc.add(nil) }
+                            return
+                        }
+                        if let previous = responses[id] {
+                            // A replay belongs to the earliest occurrence, even across midnight.
+                            responses[id] = ResponseUsage(date: min(previous.date, date),
+                                                          tokens: previous.tokens == tokens ? tokens : nil)
+                        } else {
+                            responses[id] = ResponseUsage(date: date, tokens: tokens)
+                        }
+                    }
+                }
+                for response in responses.values {
+                    if beijing.range.contains(response.date) { beijing.add(response.tokens) }
+                    if utc.range.contains(response.date) { utc.add(response.tokens) }
                 }
                 return (beijing.value, utc.value)
             } catch let error as CocoaError where attempt == 0 && error.isMissingRollout {
@@ -72,8 +90,8 @@ enum LocalTodayUsageReader {
     }
 
     private static func rolloutFiles(in active: URL, archivedDirectory: URL?) throws -> [URL] {
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
-        var files: [String: (url: URL, size: Int)] = [:]
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        var files: [URL] = []
         // Enumerate active first: files archived during discovery are then visible in the archive.
         for directory in [active, archivedDirectory].compactMap({ $0 }) {
             do {
@@ -97,16 +115,11 @@ enum LocalTodayUsageReader {
                     continue
                 }
                 guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
-                // Codex preserves the rollout filename on archive. Its segment suffix
-                // distinguishes separate logs that share the same session ID.
-                let name = url.lastPathComponent
-                let size = values.fileSize ?? 0
-                if let existing = files[name], existing.size >= size { continue }
-                files[name] = (url, size)
+                files.append(url)
             }
             if let enumerationError { throw enumerationError }
         }
-        return files.values.map(\.url)
+        return files
     }
 
     private static func openRollout(_ file: URL, archivedDirectory: URL?) throws -> FileHandle {
@@ -128,13 +141,18 @@ enum LocalTodayUsageReader {
     /// retained beyond the current line or written by this widget.
     private enum ReadError: Error { case lineTooLarge }
 
+    private struct ResponseUsage {
+        let date: Date
+        let tokens: Int64?
+    }
+
     private static func readUsage(
-        from handle: FileHandle, maximumLineBytes: Int, beijing: inout DayTotal, utc: inout DayTotal
+        from handle: FileHandle, maximumLineBytes: Int,
+        record: (Date, String?, Int64?) -> Void
     ) throws {
         var buffer = Data()
         var skippingLine = false
-        var previousCumulativeTotal: Int64?
-        var isFork = false
+        let decoder = JSONDecoder()
 
         let fractionalTimestamp = ISO8601DateFormatter()
         fractionalTimestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -142,40 +160,15 @@ enum LocalTodayUsageReader {
         wholeTimestamp.formatOptions = [.withInternetDateTime]
 
         func consume(_ line: Data) {
-            guard let event = try? JSONDecoder().decode(TokenCountEvent.self, from: line) else { return }
-            if event.identifiesFork {
-                isFork = true
-                return
-            }
-            guard
-                event.type == "event_msg",
-                event.payload?.type == "token_count",
-                let timestamp = event.timestamp,
-                let date = fractionalTimestamp.date(from: timestamp) ?? wholeTimestamp.date(from: timestamp),
-                let cumulativeTotal = event.payload?.info?.totalTokenUsage?.totalTokens,
-                cumulativeTotal >= 0
-            else {
-                return
-            }
+            guard let header = try? decoder.decode(EventHeader.self, from: line),
+                  header.type == "token_usage_record", let timestamp = header.timestamp,
+                  let date = fractionalTimestamp.date(from: timestamp) ?? wholeTimestamp.date(from: timestamp)
+            else { return }
 
-            defer { previousCumulativeTotal = cumulativeTotal }
-            let inBeijingDay = beijing.range.contains(date)
-            let inUTCDay = utc.range.contains(date)
-            guard inBeijingDay || inUTCDay else { return }
-
-            let delta: Int64?
-            if let previousCumulativeTotal {
-                delta = cumulativeTotal >= previousCumulativeTotal ? cumulativeTotal - previousCumulativeTotal : cumulativeTotal
-            } else if isFork {
-                // The first cumulative value includes usage inherited from the parent.
-                delta = event.payload?.info?.lastTokenUsage?.totalTokens.flatMap {
-                    (0...cumulativeTotal).contains($0) ? $0 : nil
-                }
-            } else {
-                delta = cumulativeTotal
-            }
-            if inBeijingDay { beijing.add(delta) }
-            if inUTCDay { utc.add(delta) }
+            let payload = try? decoder.decode(ResponseEvent.self, from: line).payload
+            let id = payload?.responseID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tokens = payload?.usage?.totalTokens
+            record(date, id, tokens.flatMap { $0 >= 0 ? $0 : nil })
         }
 
         while true {
@@ -190,8 +183,7 @@ enum LocalTodayUsageReader {
                     let available = maximumLineBytes - buffer.count
                     buffer.append(contentsOf: fragment.prefix(available))
                     if fragment.count > available {
-                        guard let header = nonTokenRecordHeader(buffer) else { throw ReadError.lineTooLarge }
-                        if header.identifiesFork { isFork = true }
+                        guard isNonUsageRecord(buffer) else { throw ReadError.lineTooLarge }
                         buffer.removeAll()
                         skippingLine = true
                     }
@@ -206,33 +198,18 @@ enum LocalTodayUsageReader {
         if !buffer.isEmpty { consume(buffer) }
     }
 
-    /// Codex writes the discriminators near the start of the JSONL envelope.
-    /// Close a bounded prefix as a JSON object to verify the actual key path.
-    /// A nested or quoted "type" in arbitrary content cannot classify the record.
-    private static func nonTokenRecordHeader(_ line: Data) -> TokenCountEvent? {
-        let header = line.prefix(4096)
+    /// Verify the root discriminator before discarding the tail of an oversized line.
+    private static func isNonUsageRecord(_ line: Data) -> Bool {
+        let prefix = line.prefix(4096)
         let decoder = JSONDecoder()
-        var sessionHeader: TokenCountEvent?
-        for boundary in header.indices where header[boundary] == 0x2C || header[boundary] == 0x7D {
-            var candidate = Data(header[..<boundary])
-            // Close the root, or close payload followed by the root.
-            for _ in 0..<2 {
-                candidate.append(0x7D)
-                guard let event = try? decoder.decode(TokenCountEvent.self, from: candidate),
-                      let type = event.type, !type.isEmpty else { continue }
-                if type == "session_meta" {
-                    // Fork metadata affects the first counter. Keep looking through the prefix.
-                    if event.identifiesFork { return event }
-                    sessionHeader = event
-                    continue
-                }
-                if type != "event_msg" { return event }
-                if let subtype = event.payload?.type, !subtype.isEmpty {
-                    return subtype == "token_count" ? nil : event
-                }
+        for end in prefix.indices where prefix[end] == 0x2C || prefix[end] == 0x7D {
+            var candidate = Data(prefix[..<end])
+            candidate.append(0x7D)
+            if let header = try? decoder.decode(EventHeader.self, from: candidate), !header.type.isEmpty {
+                return header.type != "token_usage_record"
             }
         }
-        return sessionHeader
+        return false
     }
 }
 
@@ -240,46 +217,26 @@ private extension CocoaError {
     var isMissingRollout: Bool { code == .fileNoSuchFile || code == .fileReadNoSuchFile }
 }
 
-private struct TokenCountEvent: Decodable {
+private struct EventHeader: Decodable {
+    let type: String
     let timestamp: String?
-    let type: String?
-    let payload: Payload?
+}
 
-    var identifiesFork: Bool {
-        type == "session_meta" && payload?.forkedFromID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-    }
+private struct ResponseEvent: Decodable {
+    let payload: Payload
 
     struct Payload: Decodable {
-        let type: String?
-        let info: Info?
-        let forkedFromID: String?
+        let responseID: String?
+        let usage: Usage?
 
         enum CodingKeys: String, CodingKey {
-            case type, info
-            case forkedFromID = "forked_from_id"
+            case responseID = "response_id"
+            case usage
         }
     }
 
-    struct Info: Decodable {
-        let totalTokenUsage: TokenUsage?
-        let lastTokenUsage: TokenUsage?
-
-        init(from decoder: Decoder) throws {
-            let fields = try decoder.container(keyedBy: CodingKeys.self)
-            totalTokenUsage = try fields.decodeIfPresent(TokenUsage.self, forKey: .totalTokenUsage)
-            // An unusable last count matters only for a fork's first event on the requested day.
-            lastTokenUsage = try? fields.decode(TokenUsage.self, forKey: .lastTokenUsage)
-        }
-
-        enum CodingKeys: String, CodingKey {
-            case totalTokenUsage = "total_token_usage"
-            case lastTokenUsage = "last_token_usage"
-        }
-    }
-
-    struct TokenUsage: Decodable {
+    struct Usage: Decodable {
         let totalTokens: Int64?
-
         enum CodingKeys: String, CodingKey {
             case totalTokens = "total_tokens"
         }

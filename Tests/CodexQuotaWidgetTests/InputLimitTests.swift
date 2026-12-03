@@ -73,7 +73,7 @@ final class InputLimitTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let metric = #"{"timestamp":"2031-01-02T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":7}}}}"#
+        let metric = #"{"timestamp":"2031-01-02T00:00:00Z","type":"token_usage_record","payload":{"response_id":"synthetic","usage":{"total_tokens":7}}}"#
         let url = root.appendingPathComponent("synthetic.jsonl")
         for newline in ["", "\n"] {
             let data = Data((metric + "\n" + String(repeating: "x", count: 2_000) + newline).utf8)
