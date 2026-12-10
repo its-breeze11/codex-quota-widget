@@ -46,6 +46,12 @@ actor UsageStore {
                 tokens INTEGER NOT NULL,
                 fetched_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS quota_samples (
+                observed REAL PRIMARY KEY NOT NULL,
+                remaining INTEGER NOT NULL CHECK(remaining BETWEEN 0 AND 100),
+                resets_at INTEGER,
+                window_minutes INTEGER
+            );
             """
         var errorPointer: UnsafeMutablePointer<CChar>?
         guard sqlite3_exec(pointer, createTableSQL, nil, nil, &errorPointer) == SQLITE_OK else {
@@ -114,6 +120,64 @@ actor UsageStore {
         guard sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK else {
             throw UsageStoreError.execute(String(cString: sqlite3_errmsg(database)))
         }
+    }
+
+    func saveQuota(_ samples: [QuotaSample]) throws {
+        guard !samples.isEmpty else { return }
+        guard let database else { throw UsageStoreError.open("数据库未初始化") }
+        let sql = "INSERT OR IGNORE INTO quota_samples(observed, remaining, resets_at, window_minutes) VALUES (?, ?, ?, ?)"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw UsageStoreError.execute(String(cString: sqlite3_errmsg(database)))
+        }
+        defer { sqlite3_finalize(statement) }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            for sample in samples {
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+                sqlite3_bind_double(statement, 1, sample.time.timeIntervalSince1970)
+                sqlite3_bind_int64(statement, 2, Int64(sample.remaining))
+                if let reset = sample.reset { sqlite3_bind_int64(statement, 3, Int64(reset.timeIntervalSince1970)) }
+                if let minutes = sample.windowMinutes { sqlite3_bind_int64(statement, 4, minutes) }
+                guard sqlite3_step(statement) == SQLITE_DONE else {
+                    throw UsageStoreError.execute(String(cString: sqlite3_errmsg(database)))
+                }
+            }
+            try execute("COMMIT")
+        } catch {
+            if sqlite3_get_autocommit(database) == 0 { try execute("ROLLBACK") }
+            throw error
+        }
+    }
+
+    func quotaHistory(asOf now: Date) throws -> [MorningQuota] {
+        guard let database else { throw UsageStoreError.open("数据库未初始化") }
+        let sql = """
+            SELECT observed, remaining, resets_at, window_minutes FROM quota_samples
+            WHERE observed >= ? OR observed = (SELECT MAX(observed) FROM quota_samples WHERE observed < ?)
+            ORDER BY observed
+            """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw UsageStoreError.execute(String(cString: sqlite3_errmsg(database)))
+        }
+        defer { sqlite3_finalize(statement) }
+        let first = MorningQuota.cutoffs(asOf: now)[0].timeIntervalSince1970
+        sqlite3_bind_double(statement, 1, first)
+        sqlite3_bind_double(statement, 2, first)
+        var samples: [QuotaSample] = []
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw UsageStoreError.execute(String(cString: sqlite3_errmsg(database))) }
+            let time = Date(timeIntervalSince1970: sqlite3_column_double(statement, 0))
+            let window = RateLimitWindow(usedPercent: 100 - Int(sqlite3_column_int(statement, 1)),
+                windowDurationMins: sqlite3_column_type(statement, 3) == SQLITE_NULL ? nil : sqlite3_column_int64(statement, 3),
+                resetsAt: sqlite3_column_type(statement, 2) == SQLITE_NULL ? nil : sqlite3_column_int64(statement, 2))
+            samples.append(QuotaSample(time: time, window: window))
+        }
+        return MorningQuota.history(asOf: now, samples: samples)
     }
 
     func loadAll() throws -> [DailyUsageBucket] {

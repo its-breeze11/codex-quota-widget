@@ -89,7 +89,7 @@ enum LocalTodayUsageReader {
         return (nil, nil)
     }
 
-    private static func rolloutFiles(in active: URL, archivedDirectory: URL?) throws -> [URL] {
+    static func rolloutFiles(in active: URL, archivedDirectory: URL?, includeCompressed: Bool = false) throws -> [URL] {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
         var files: [URL] = []
         // Enumerate active first: files archived during discovery are then visible in the archive.
@@ -106,7 +106,7 @@ enum LocalTodayUsageReader {
                 errorHandler: { _, error in enumerationError = error; return false }
             ) else { throw CocoaError(.fileReadUnknown) }
 
-            for case let url as URL in enumerator where url.pathExtension == "jsonl" {
+            for case let url as URL in enumerator where url.pathExtension == "jsonl" || (includeCompressed && url.lastPathComponent.hasSuffix(".jsonl.zst")) {
                 let values: URLResourceValues
                 do {
                     values = try url.resourceValues(forKeys: keys)
@@ -122,7 +122,7 @@ enum LocalTodayUsageReader {
         return files
     }
 
-    private static func openRollout(_ file: URL, archivedDirectory: URL?) throws -> FileHandle {
+    static func openRollout(_ file: URL, archivedDirectory: URL?) throws -> FileHandle {
         do {
             return try FileHandle(forReadingFrom: file)
         } catch let error as CocoaError where error.isMissingRollout {
@@ -150,8 +150,6 @@ enum LocalTodayUsageReader {
         from handle: FileHandle, maximumLineBytes: Int,
         record: (Date, String?, Int64?) -> Void
     ) throws {
-        var buffer = Data()
-        var skippingLine = false
         let decoder = JSONDecoder()
 
         let fractionalTimestamp = ISO8601DateFormatter()
@@ -171,6 +169,15 @@ enum LocalTodayUsageReader {
             record(date, id, tokens.flatMap { $0 >= 0 ? $0 : nil })
         }
 
+        try readLines(from: handle, maximumLineBytes: maximumLineBytes, canSkip: {
+            knownRootType($0).map { $0 != "token_usage_record" } ?? false
+        }, consume: consume)
+    }
+
+    static func readLines(from handle: FileHandle, maximumLineBytes: Int,
+                          canSkip: (Data) -> Bool, consume: (Data) -> Void) throws {
+        var buffer = Data()
+        var skippingLine = false
         while true {
             let chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
             guard !chunk.isEmpty else { break }
@@ -183,7 +190,7 @@ enum LocalTodayUsageReader {
                     let available = maximumLineBytes - buffer.count
                     buffer.append(contentsOf: fragment.prefix(available))
                     if fragment.count > available {
-                        guard isNonUsageRecord(buffer) else { throw ReadError.lineTooLarge }
+                        guard canSkip(buffer) else { throw ReadError.lineTooLarge }
                         buffer.removeAll()
                         skippingLine = true
                     }
@@ -199,17 +206,17 @@ enum LocalTodayUsageReader {
     }
 
     /// Verify the root discriminator before discarding the tail of an oversized line.
-    private static func isNonUsageRecord(_ line: Data) -> Bool {
+    static func knownRootType(_ line: Data) -> String? {
         let prefix = line.prefix(4096)
         let decoder = JSONDecoder()
         for end in prefix.indices where prefix[end] == 0x2C || prefix[end] == 0x7D {
             var candidate = Data(prefix[..<end])
             candidate.append(0x7D)
             if let header = try? decoder.decode(EventHeader.self, from: candidate), !header.type.isEmpty {
-                return header.type != "token_usage_record"
+                return header.type
             }
         }
-        return false
+        return nil
     }
 }
 

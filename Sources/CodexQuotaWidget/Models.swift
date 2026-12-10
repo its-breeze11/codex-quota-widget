@@ -308,6 +308,7 @@ struct DashboardSnapshot: Equatable {
     let rateLimits: RateLimitsResponse
     let usage: TokenUsageResponse
     let fetchedAt: Date
+    let quotaSampledAt: Date
 }
 
 extension Int64 {

@@ -55,6 +55,8 @@ struct DashboardView: View {
                             if presentation.isChartVisible {
                                 UsageHistoryCard(
                                     history: viewModel.history,
+                                    morningHistory: viewModel.morningHistory,
+                                    morningHistoryNote: viewModel.morningHistoryNote,
                                     todayLocalTokens: viewModel.todayLocalTokens,
                                     summary: snapshot.usage.summary,
                                     chartHeight: max(80, geometry.size.height - 205),
@@ -752,19 +754,22 @@ private enum HistoryRange: String, CaseIterable, Identifiable {
     case week = "7 天"
     case month = "30 天"
     case all = "全部"
+    case percent = "百分比"
 
     var id: String { rawValue }
     var dayCount: Int? {
         switch self {
         case .week: return 7
         case .month: return 30
-        case .all: return nil
+        case .all, .percent: return nil
         }
     }
 }
 
 private struct UsageHistoryCard: View {
     let history: [DailyUsageBucket]
+    let morningHistory: [MorningQuota]
+    let morningHistoryNote: String?
     let todayLocalTokens: Int64?
     let summary: AccountTokenUsageSummary
     let chartHeight: CGFloat
@@ -815,7 +820,7 @@ private struct UsageHistoryCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: range == .percent ? 6 : 14) {
             HStack(alignment: .top, spacing: 28) {
                 UsageSummaryMetric(label: "1d 消耗", value: todayLocalTokens, accent: true)
                 UsageSummaryMetric(label: "7d 消耗", value: sevenDayTotal)
@@ -831,9 +836,11 @@ private struct UsageHistoryCard: View {
                 detailsButton
                 verifyButton
             }
-            .padding(.bottom, 16)
+            .padding(.bottom, range == .percent ? 0 : 16)
 
-            if visibleHistory.isEmpty {
+            if range == .percent {
+                MorningQuotaChart(days: morningHistory, note: morningHistoryNote)
+            } else if visibleHistory.isEmpty {
                 Text("服务端暂未返回每日 Token 数据")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -965,7 +972,7 @@ private struct UsageHistoryCard: View {
         }
         .labelsHidden()
         .pickerStyle(.segmented)
-        .frame(width: 160)
+        .frame(width: 195)
     }
 }
 
@@ -1120,7 +1127,7 @@ private struct UsageCalculationDetailSheet: View {
     }
 }
 
-private enum UsagePalette {
+enum UsagePalette {
     static let background = Color(red: 0.047, green: 0.071, blue: 0.102)
     static let header = Color(red: 0.065, green: 0.094, blue: 0.133)
     static let card = Color(red: 0.102, green: 0.145, blue: 0.200)

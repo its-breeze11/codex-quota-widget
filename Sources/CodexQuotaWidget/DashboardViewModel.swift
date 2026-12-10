@@ -22,6 +22,10 @@ final class DashboardViewModel: ObservableObject {
 
     @Published private(set) var snapshot: DashboardSnapshot?
     @Published private(set) var history: [DailyUsageBucket] = []
+    @Published private(set) var morningHistory: [MorningQuota] = []
+    @Published private(set) var morningHistoryNote: String?
+    private var backfilledCutoff: Date?
+    private var retryBackfillAfter: Date?
     @Published private(set) var todayLocalTokens: Int64?
     @Published private(set) var isRefreshing = false
     @Published private(set) var errorMessage: String?
@@ -141,6 +145,34 @@ final class DashboardViewModel: ObservableObject {
         }
     }
 
+    private func updateMorningHistory(_ snapshot: DashboardSnapshot) async {
+        guard let usageStore else { morningHistoryNote = "本地额度记录不可用"; return }
+        let now = snapshot.fetchedAt
+        let cutoffs = MorningQuota.cutoffs(asOf: now)
+        do {
+            if let window = snapshot.rateLimits.primaryDisplayBuckets.first?.primary {
+                try await usageStore.saveQuota([QuotaSample(time: snapshot.quotaSampledAt, window: window)])
+            }
+            if backfilledCutoff != cutoffs.last, now >= (retryBackfillAfter ?? .distantPast) {
+                do {
+                    let samples = try await Task.detached(priority: .utility) {
+                        let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+                        return try QuotaLogReader.samples(since: cutoffs[0], in: home)
+                    }.value
+                    try await usageStore.saveQuota(samples)
+                    backfilledCutoff = cutoffs.last
+                    retryBackfillAfter = nil
+                } catch {
+                    retryBackfillAfter = now.addingTimeInterval(15 * 60)
+                }
+            }
+            morningHistory = try await usageStore.quotaHistory(asOf: now)
+            morningHistoryNote = backfilledCutoff == cutoffs.last ? nil : "日志回填未完成，仅展示已保存的采样"
+        } catch {
+            morningHistoryNote = "本地额度记录读写失败"
+        }
+    }
+
     private func load(archiveRefresh: ArchiveRefreshScope = .recent(days: 7)) async {
         guard !isRefreshing else { return }
         isRefreshing = true
@@ -206,6 +238,7 @@ final class DashboardViewModel: ObservableObject {
             todayLocalTokens = localTokens.beijing
             lastUpdated = newSnapshot.fetchedAt
             errorMessage = nil
+            await updateMorningHistory(newSnapshot)
         } catch {
             if case CodexClientError.executableNotFound = error, snapshot == nil {
                 errorMessage = nil

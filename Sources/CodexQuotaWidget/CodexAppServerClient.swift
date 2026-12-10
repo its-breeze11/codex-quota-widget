@@ -231,6 +231,7 @@ struct CodexAppServerClient {
         )
 
         var didInitialize = false
+        var quotaSampledAt: Date?
         var rateLimits: RateLimitsResponse?
         var usage: TokenUsageResponse?
 
@@ -265,6 +266,7 @@ struct CodexAppServerClient {
 
             switch id {
             case 2:
+                quotaSampledAt = Date()
                 rateLimits = try JSONDecoder().decode(RateLimitsResponse.self, from: resultData)
             case 3:
                 usage = try JSONDecoder().decode(TokenUsageResponse.self, from: resultData)
@@ -273,11 +275,11 @@ struct CodexAppServerClient {
             }
         }
 
-        guard let rateLimits, let usage else {
+        guard let rateLimits, let usage, let quotaSampledAt else {
             throw CodexClientError.malformedResponse
         }
 
-        return DashboardSnapshot(rateLimits: rateLimits, usage: usage, fetchedAt: Date())
+        return DashboardSnapshot(rateLimits: rateLimits, usage: usage, fetchedAt: Date(), quotaSampledAt: quotaSampledAt)
     }
 
     private static func locateCodexExecutable() throws -> URL {
