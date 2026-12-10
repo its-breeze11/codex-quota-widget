@@ -163,7 +163,7 @@ actor UsageStore {
             throw UsageStoreError.execute(String(cString: sqlite3_errmsg(database)))
         }
         defer { sqlite3_finalize(statement) }
-        let first = MorningQuota.cutoffs(asOf: now)[0].timeIntervalSince1970
+        let first = MorningQuota.dayStarts(asOf: now)[0].timeIntervalSince1970
         sqlite3_bind_double(statement, 1, first)
         sqlite3_bind_double(statement, 2, first)
         var samples: [QuotaSample] = []

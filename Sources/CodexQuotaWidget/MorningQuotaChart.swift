@@ -17,21 +17,30 @@ struct MorningQuotaChart: View {
     private static let timestamp = formatter("MM/dd HH:mm:ss")
 
     private func label(_ day: MorningQuota) -> String {
-        let prefix = Self.dayLabel.string(from: day.cutoff) + " 06:00"
+        let prefix = Self.dayLabel.string(from: day.start) + (day.isInProgress ? "（进行中）" : " 期末")
         guard let sample = day.sample else { return prefix + " · 无有效采样" }
         return prefix + " · 剩余 " + String(sample.remaining) + "% · 采样于 " + Self.timestamp.string(from: sample.time)
     }
 
     private func usageLabel(_ day: MorningQuota) -> String {
-        let start = Self.dayLabel.string(from: day.cutoff.addingTimeInterval(-86400))
-        let end = Self.dayLabel.string(from: day.cutoff)
-        return "\(start) 06:00 → \(end) 06:00 · " + day.usage.detail
+        let start = Self.dayLabel.string(from: day.start)
+        let end: String
+        if day.isInProgress {
+            if let sample = day.sample, sample.time >= day.start {
+                end = Self.timestamp.string(from: sample.time)
+            } else {
+                end = "当前"
+            }
+        } else {
+            end = Self.dayLabel.string(from: day.start.addingTimeInterval(86400)) + " 06:00"
+        }
+        return "\(start) 06:00 → \(end) · " + day.usage.detail
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(selected.flatMap { days.indices.contains($0) ? label(days[$0]) : nil }
-                 ?? note ?? "北京时间 06:00 剩余额度")
+                 ?? note ?? "期末剩余额度 · 进行中取最新采样")
                 .font(.caption2)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -104,7 +113,7 @@ struct MorningQuotaChart: View {
                     AxisMarks(values: Array(days.indices)) { value in
                         if let i = value.as(Int.self), days.indices.contains(i) {
                             AxisValueLabel(centered: false, anchor: .top, collisionResolution: .disabled) {
-                                Text(Self.dayLabel.string(from: days[i].cutoff))
+                                Text(Self.dayLabel.string(from: days[i].start))
                             }
                         }
                     }

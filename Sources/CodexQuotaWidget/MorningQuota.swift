@@ -35,19 +35,19 @@ enum DailyQuotaUse: Equatable {
 }
 
 struct MorningQuota: Identifiable, Equatable {
-    let cutoff: Date
+    let start: Date
+    let isInProgress: Bool
     let sample: QuotaSample?
     let usage: DailyQuotaUse
-    var id: Date { cutoff }
+    var id: Date { start }
 
     static let beijing = TimeZone(secondsFromGMT: 8 * 3600)!
-    static func cutoffs(asOf now: Date) -> [Date] {
+    static func dayStarts(asOf now: Date) -> [Date] {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = beijing
         let six = calendar.startOfDay(for: now).addingTimeInterval(6 * 3600)
         let last = six <= now ? six : six.addingTimeInterval(-86400)
-        // The first cutoff is the baseline for the seven displayed intervals.
-        return (0..<8).reversed().map { last.addingTimeInterval(Double(-$0) * 86400) }
+        return (0..<7).reversed().map { last.addingTimeInterval(Double(-$0) * 86400) }
     }
 
     static func history(asOf now: Date, samples: [QuotaSample]) -> [MorningQuota] {
@@ -56,7 +56,9 @@ struct MorningQuota: Identifiable, Equatable {
         var previousSample: QuotaSample?
         var previousExpired = false
         var history: [MorningQuota] = []
-        for (offset, cutoff) in cutoffs(asOf: now).enumerated() {
+        let starts = dayStarts(asOf: now)
+        // The final boundary moves with refreshes. The seven day labels stay fixed until 06:00.
+        for (offset, cutoff) in (starts + [now]).enumerated() {
             let startIndex = index
             while index < ordered.count, ordered[index].time <= cutoff { index += 1 }
             let latest = index > 0 ? ordered[index - 1] : nil
@@ -78,7 +80,8 @@ struct MorningQuota: Identifiable, Equatable {
                 else if let previousSample, let current {
                     usage = dailyUse(from: previousSample, to: current, observations: ordered[startIndex..<index])
                 } else { usage = .missingSample }
-                history.append(MorningQuota(cutoff: cutoff, sample: current, usage: usage))
+                history.append(MorningQuota(start: starts[offset - 1], isInProgress: offset == starts.count,
+                                            sample: current, usage: usage))
             }
             previousSample = current
             previousExpired = expired

@@ -148,26 +148,26 @@ final class DashboardViewModel: ObservableObject {
     private func updateMorningHistory(_ snapshot: DashboardSnapshot) async {
         guard let usageStore else { morningHistoryNote = "本地额度记录不可用"; return }
         let now = snapshot.fetchedAt
-        let cutoffs = MorningQuota.cutoffs(asOf: now)
+        let starts = MorningQuota.dayStarts(asOf: now)
         do {
             if let window = snapshot.rateLimits.primaryDisplayBuckets.first?.primary {
                 try await usageStore.saveQuota([QuotaSample(time: snapshot.quotaSampledAt, window: window)])
             }
-            if backfilledCutoff != cutoffs.last, now >= (retryBackfillAfter ?? .distantPast) {
+            if backfilledCutoff != starts.last, now >= (retryBackfillAfter ?? .distantPast) {
                 do {
                     let samples = try await Task.detached(priority: .utility) {
                         let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
-                        return try QuotaLogReader.samples(since: cutoffs[0], in: home)
+                        return try QuotaLogReader.samples(since: starts[0], in: home)
                     }.value
                     try await usageStore.saveQuota(samples)
-                    backfilledCutoff = cutoffs.last
+                    backfilledCutoff = starts.last
                     retryBackfillAfter = nil
                 } catch {
                     retryBackfillAfter = now.addingTimeInterval(15 * 60)
                 }
             }
             morningHistory = try await usageStore.quotaHistory(asOf: now)
-            morningHistoryNote = backfilledCutoff == cutoffs.last ? nil : "日志回填未完成，仅展示已保存的采样"
+            morningHistoryNote = backfilledCutoff == starts.last ? nil : "日志回填未完成，仅展示已保存的采样"
         } catch {
             morningHistoryNote = "本地额度记录读写失败"
         }
