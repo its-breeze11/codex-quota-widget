@@ -1,140 +1,184 @@
 import SwiftUI
-import Charts
 
 struct MorningQuotaChart: View {
     let days: [MorningQuota]
     let note: String?
-    @State private var selected: Int?
+    @State private var selection: Date?
 
     private static func formatter(_ format: String) -> DateFormatter {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.timeZone = MorningQuota.beijing
-        formatter.dateFormat = format
-        return formatter
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.timeZone = MorningQuota.beijing
+        f.dateFormat = format
+        return f
     }
-    private static let dayLabel = formatter("M/d")
-    private static let timestamp = formatter("MM/dd HH:mm:ss")
+    private static let date = formatter("M/d")
+    private static let clock = formatter("HH:mm")
+    private static let precisionClock = formatter("HH:mm:ss")
+    private static let colors = [UsagePalette.quotaBrightGreen, UsagePalette.warning, Color.purple, Color.teal]
+    private var selected: MorningQuota? { days.first { $0.start == selection } ?? days.last }
 
-    private func label(_ day: MorningQuota) -> String {
-        let prefix = Self.dayLabel.string(from: day.start) + (day.isInProgress ? "（进行中）" : " 期末")
-        guard let sample = day.sample else { return prefix + " · 无有效采样" }
-        return prefix + " · 剩余 " + String(sample.remaining) + "% · 采样于 " + Self.timestamp.string(from: sample.time)
+    static func axisLimit(_ peak: Double, minimum: Double) -> Double {
+        let target = max(minimum, peak * 1.1)
+        let unit = pow(10, floor(log10(target)))
+        return ([1.0, 2, 4, 5, 10].first { $0 * unit >= target } ?? 10) * unit
     }
 
-    private func usageLabel(_ day: MorningQuota) -> String {
-        let start = Self.dayLabel.string(from: day.start)
-        let end: String
-        if day.isInProgress {
-            if let sample = day.sample, sample.time >= day.start {
-                end = Self.timestamp.string(from: sample.time)
-            } else {
-                end = "当前"
-            }
-        } else {
-            end = Self.dayLabel.string(from: day.start.addingTimeInterval(86400)) + " 06:00"
-        }
-        return "\(start) 06:00 → \(end) · " + day.usage.detail
+    private func tokenLabel(_ tokens: Int64?) -> String {
+        guard let tokens else { return "—" }
+        return tokens == 0 ? "0" : tokens.millionTokenNumber
+    }
+    private func percentLabel(_ day: MorningQuota) -> String {
+        day.percent.map { "\($0)%" + (day.partial ? "*" : "") } ?? "—"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(selected.flatMap { days.indices.contains($0) ? label(days[$0]) : nil }
-                 ?? note ?? "期末剩余额度 · 进行中取最新采样")
-                .font(.caption2)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            if days.isEmpty {
-                Text(note == nil ? "正在读取额度记录…" : "暂无可用采样")
-                    .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Text("使用比例（%）")
+                Spacer()
+                Text("● Token（M）").foregroundStyle(UsagePalette.blue)
+            }.font(.caption2)
+            if let selected {
+                graph
+                HStack(spacing: 8) {
+                    Text(Self.date.string(from: selected.start) + (selected.isInProgress ? " · 进行中" : ""))
+                        .fontWeight(.semibold)
+                    if selected.segments.compactMap(\.cycle).count > 1 {
+                        Text("重置 \(selected.segments.compactMap(\.cycle).count - 1) 次")
+                    }
+                    Text(selected.sample.map { "剩余 \($0.remaining)%" } ?? "剩余 —")
+                    Spacer()
+                    Text(percentLabel(selected) + " · " + tokenLabel(selected.totalTokens) + " M")
+                }
+                .font(.caption).monospacedDigit()
+                .help(selected.sample.map { "期末余额采样于 \($0.time.beijingDateTime)" } ?? "缺少有效采样")
+                details(selected)
+                if let note { Text(note).font(.caption2).foregroundStyle(.secondary) }
             } else {
-                chart(lineChart, upperBound: 100, showDates: false)
-                Text(selected.flatMap { days.indices.contains($0) ? usageLabel(days[$0]) : nil } ?? "每日使用比例")
-                    .font(.caption2).lineLimit(1).minimumScaleFactor(0.8)
-                let peak = days.compactMap { $0.usage.percent }.max() ?? 0
-                chart(barChart, upperBound: max(10, ((peak + 9) / 10) * 10), showDates: true)
+                Text(note ?? "正在读取额度和 Token 记录…").font(.caption)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private var lineChart: some View {
-        Chart {
-            ForEach(days.indices, id: \.self) { i in
-                if let sample = days[i].sample {
-                    let segment = days[..<i].lastIndex { $0.sample == nil } ?? -1
-                    LineMark(x: .value("日期", i), y: .value("剩余额度", sample.remaining),
-                             series: .value("连续日期", segment))
-                    PointMark(x: .value("日期", i), y: .value("剩余额度", sample.remaining))
-                        .symbol {
-                            if i > 0 && days[i-1].sample?.time == sample.time {
-                                Circle().fill(UsagePalette.card).overlay(Circle().stroke(lineWidth: 1.5))
-                                    .frame(width: 6, height: 6)
-                            } else {
-                                Circle().frame(width: 6, height: 6)
+    private var graph: some View {
+        let left = Self.axisLimit(Double(days.compactMap(\.percent).max() ?? 0), minimum: 10)
+        let right = Self.axisLimit(Double(days.compactMap(\.totalTokens).max() ?? 0) / 1e6, minimum: 1)
+        return GeometryReader { geometry in
+            let inset: CGFloat = 29
+            let width = max(1, (geometry.size.width - 2 * inset) / CGFloat(days.count))
+            let height = max(1, geometry.size.height - 40)
+            let baseline = height + 23
+            ZStack(alignment: .topLeading) {
+                ForEach(0..<3) { tick in
+                    let f = Double(tick) / 2
+                    let y = baseline - height * f
+                    Rectangle().fill(UsagePalette.border)
+                        .frame(width: width * CGFloat(days.count), height: 1).offset(x: inset, y: y)
+                    Text((left*f).formatted(.number.precision(.fractionLength(0...1))))
+                        .position(x: inset/2, y: y)
+                    Text((right*f).formatted(.number.precision(.fractionLength(0...1))))
+                        .foregroundStyle(UsagePalette.blue).position(x: geometry.size.width-inset/2, y: y)
+                }
+                ForEach(days.indices, id: \.self) { i in
+                    let day = days[i]
+                    let x = inset + width * (CGFloat(i) + 0.5)
+                    if selected?.id == day.id {
+                        Rectangle().fill(Color.primary.opacity(0.045)).frame(width: width, height: baseline)
+                            .offset(x: x-width/2)
+                    }
+                    VStack(spacing: 0) {
+                        ForEach(day.segments.indices.reversed(), id: \.self) { j in
+                            let row = day.segments[j]
+                            if let p = row.percent, let cycle = row.cycle {
+                                Rectangle().fill(Self.colors[cycle % Self.colors.count])
+                                    .frame(width: min(15,width/2), height: height * Double(p)/left)
                             }
                         }
-                        .accessibilityLabel(label(days[i]))
+                    }.fixedSize().position(x: x, y: baseline - height * Double(day.percent ?? 0)/left/2)
                 }
-            }
-        }
-        .foregroundStyle(UsagePalette.blue)
+                Path { path in
+                    var previous = false
+                    for (i, day) in days.enumerated() {
+                        guard let t = day.totalTokens else { previous = false; continue }
+                        let point = CGPoint(x: inset + width * (CGFloat(i)+0.5), y: baseline-height*Double(t)/1e6/right)
+                        if previous { path.addLine(to: point) } else { path.move(to: point) }
+                        previous = true
+                    }
+                }.stroke(UsagePalette.blue, lineWidth: 1.8)
+                ForEach(days.indices, id: \.self) { i in
+                    let day = days[i]
+                    let x = inset + width * (CGFloat(i)+0.5)
+                    let tokenHeight = height * Double(day.totalTokens ?? 0)/1e6/right
+                    if day.totalTokens != nil {
+                        Circle().fill(UsagePalette.blue).frame(width: 5,height: 5)
+                            .position(x: x, y: baseline-tokenHeight)
+                    }
+                    VStack(spacing: 0) {
+                        Text(tokenLabel(day.totalTokens)).foregroundStyle(UsagePalette.blue)
+                        Text(percentLabel(day))
+                    }.font(.system(size: 10)).monospacedDigit()
+                        .background(UsagePalette.card.opacity(0.92))
+                        .position(x: x, y: baseline - max(tokenHeight, height * Double(day.percent ?? 0)/left) - 12)
+                    Button { selection = day.start } label: {
+                        VStack { Spacer(); Text(Self.date.string(from: day.start)) }
+                            .frame(width: width, height: geometry.size.height).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                        .accessibilityLabel(Self.date.string(from: day.start) + " 使用 " + percentLabel(day))
+                        .onHover { inside in if inside { selection = day.start } }
+                        .position(x: x, y: geometry.size.height/2)
+                }
+            }.font(.system(size: 10)).monospacedDigit()
+        }.frame(minHeight: 80)
     }
 
-    private var barChart: some View {
-        Chart {
-            ForEach(days.indices, id: \.self) { i in
-                let day = days[i]
-                BarMark(x: .value("日期", i), y: .value("每日使用比例", day.usage.percent ?? 0), width: 14)
-                    .foregroundStyle(UsagePalette.quotaBrightGreen)
-                    .annotation(position: .top, spacing: 1) {
-                        Text(day.usage.percent.map { "\($0)%" } ?? "—")
-                            .font(.caption2.monospacedDigit())
+    private func details(_ day: MorningQuota) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            fields("时段", "额度", "使用", "Token (M)", "估算容量 (M)")
+                .foregroundStyle(.secondary)
+            if day.empty {
+                fields("全日无记录", "—", "0%", "0", "—")
+            } else if day.segments.isEmpty {
+                Text("暂无有效采样").foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(day.segments.indices, id: \.self) { i in
+                            let row = day.segments[i]
+                            let period = Self.clock.string(from: row.start) + "–" + Self.clock.string(from: row.end)
+                            let quota = row.opening.map(String.init) ?? "—"
+                            let remaining = row.closing.map(String.init) ?? "—"
+                            let capacity = row.capacity.map {
+                                (row.carriedCapacity ? "沿用 ≈" : "≈") + ($0/1e6).formatted(.number.precision(.fractionLength(0...2)))
+                            } ?? ((row.percent ?? 0) > 0 ? "数据不足" : "—")
+                            fields(row.cycle == nil ? "待归属 " + period : period,
+                                   row.cycle == nil ? "—" : quota + "→" + remaining,
+                                   row.percent.map { "\($0)%" } ?? "—", tokenLabel(row.tokens),
+                                   capacity,
+                                   color: row.cycle.map { Self.colors[$0 % Self.colors.count] })
+                                .help("\(row.start.beijingDateTime) → \(row.end.beijingDateTime) · " +
+                                      (row.tokens.map { "\($0) Token" } ?? "Token 未知") +
+                                      (row.carriedCapacity ? " · 沿用同一额度周期的容量估算" : ""))
+                        }
                     }
-                    .accessibilityLabel(usageLabel(day))
+                }.frame(height: min(CGFloat(day.segments.count)*17, 64))
+                if day.partial { Text("* 仅合计已知降幅").foregroundStyle(.secondary) }
             }
-        }
+        }.font(.system(size: 10)).monospacedDigit()
     }
 
-    private func chart(_ content: some View, upperBound: Int, showDates: Bool) -> some View {
-        content
-            .chartXScale(domain: 0...6, range: .plotDimension(padding: 16))
-            .chartYScale(domain: 0...upperBound, range: .plotDimension(startPadding: 0, endPadding: showDates ? 14 : 3))
-            .chartYAxis {
-                AxisMarks(position: .leading, values: [0, upperBound]) { value in
-                    AxisGridLine()
-                    if let n = value.as(Int.self) {
-                        AxisValueLabel { Text("\(n)%").frame(width: 32, alignment: .trailing) }
-                    }
-                }
-            }
-            .chartXAxis {
-                if showDates {
-                    AxisMarks(values: Array(days.indices)) { value in
-                        if let i = value.as(Int.self), days.indices.contains(i) {
-                            AxisValueLabel(centered: false, anchor: .top, collisionResolution: .disabled) {
-                                Text(Self.dayLabel.string(from: days[i].start))
-                            }
-                        }
-                    }
-                }
-            }
-            .chartOverlay { proxy in
-                GeometryReader { geometry in
-                    Color.clear.contentShape(Rectangle()).onContinuousHover { phase in
-                        switch phase {
-                        case .active(let location):
-                            let plot = geometry[proxy.plotAreaFrame]
-                            guard plot.contains(location),
-                                  let x: Double = proxy.value(atX: location.x - plot.minX) else {
-                                selected = nil
-                                return
-                            }
-                            selected = min(6, max(0, Int(x.rounded())))
-                        case .ended: selected = nil
-                        }
-                    }
-                }
-            }
+    private func fields(_ time: String, _ balance: String, _ percent: String, _ tokens: String,
+                        _ capacity: String, color: Color? = nil) -> some View {
+        HStack(spacing: 3) {
+            HStack(spacing: 2) {
+                if let color { Circle().fill(color).frame(width: 5, height: 5) }
+                Text(time)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            Text(balance).frame(width: 43, alignment: .trailing)
+            Text(percent).frame(width: 33, alignment: .trailing)
+            Text(tokens).frame(width: 53, alignment: .trailing)
+            Text(capacity).frame(width: 67, alignment: .trailing)
+        }.lineLimit(1).minimumScaleFactor(0.75)
     }
 }

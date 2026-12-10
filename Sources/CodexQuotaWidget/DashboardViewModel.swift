@@ -24,8 +24,7 @@ final class DashboardViewModel: ObservableObject {
     @Published private(set) var history: [DailyUsageBucket] = []
     @Published private(set) var morningHistory: [MorningQuota] = []
     @Published private(set) var morningHistoryNote: String?
-    private var backfilledCutoff: Date?
-    private var retryBackfillAfter: Date?
+    private let quotaLogs = QuotaLogReader()
     @Published private(set) var todayLocalTokens: Int64?
     @Published private(set) var isRefreshing = false
     @Published private(set) var errorMessage: String?
@@ -147,27 +146,21 @@ final class DashboardViewModel: ObservableObject {
 
     private func updateMorningHistory(_ snapshot: DashboardSnapshot) async {
         guard let usageStore else { morningHistoryNote = "本地额度记录不可用"; return }
-        let now = snapshot.fetchedAt
+        let now = snapshot.quotaSampledAt
         let starts = MorningQuota.dayStarts(asOf: now)
         do {
             if let window = snapshot.rateLimits.primaryDisplayBuckets.first?.primary {
                 try await usageStore.saveQuota([QuotaSample(time: snapshot.quotaSampledAt, window: window)])
             }
-            if backfilledCutoff != starts.last, now >= (retryBackfillAfter ?? .distantPast) {
-                do {
-                    let samples = try await Task.detached(priority: .utility) {
-                        let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
-                        return try QuotaLogReader.samples(since: starts[0], in: home)
-                    }.value
-                    try await usageStore.saveQuota(samples)
-                    backfilledCutoff = starts.last
-                    retryBackfillAfter = nil
-                } catch {
-                    retryBackfillAfter = now.addingTimeInterval(15 * 60)
-                }
+            if morningHistory.isEmpty {
+                morningHistory = try await usageStore.quotaHistory(asOf: now, tokens: nil, quotaComplete: false)
+                morningHistoryNote = "正在核对本机 Token 记录…"
             }
-            morningHistory = try await usageStore.quotaHistory(asOf: now)
-            morningHistoryNote = backfilledCutoff == starts.last ? nil : "日志回填未完成，仅展示已保存的采样"
+            let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+            let log = try? await quotaLogs.read(since: starts[0], in: home)
+            if let log { try await usageStore.saveQuota(log.samples) }
+            morningHistory = try await usageStore.quotaHistory(asOf: now, tokens: log?.tokens, quotaComplete: log != nil, previous: morningHistory)
+            morningHistoryNote = log == nil ? "日志读取不完整，Token 用量未知" : nil
         } catch {
             morningHistoryNote = "本地额度记录读写失败"
         }

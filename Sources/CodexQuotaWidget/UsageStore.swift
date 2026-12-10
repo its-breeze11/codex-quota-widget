@@ -151,7 +151,8 @@ actor UsageStore {
         }
     }
 
-    func quotaHistory(asOf now: Date) throws -> [MorningQuota] {
+    func quotaHistory(asOf now: Date, tokens: [TokenObservation]?, quotaComplete: Bool = true,
+                      previous: [MorningQuota] = []) throws -> [MorningQuota] {
         guard let database else { throw UsageStoreError.open("数据库未初始化") }
         let sql = """
             SELECT observed, remaining, resets_at, window_minutes FROM quota_samples
@@ -177,7 +178,7 @@ actor UsageStore {
                 resetsAt: sqlite3_column_type(statement, 2) == SQLITE_NULL ? nil : sqlite3_column_int64(statement, 2))
             samples.append(QuotaSample(time: time, window: window))
         }
-        return MorningQuota.history(asOf: now, samples: samples)
+        return MorningQuota.history(asOf: now, samples: samples, tokens: tokens, quotaComplete: quotaComplete, previous: previous)
     }
 
     func loadAll() throws -> [DailyUsageBucket] {

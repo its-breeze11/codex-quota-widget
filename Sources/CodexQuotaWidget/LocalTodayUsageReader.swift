@@ -66,13 +66,8 @@ enum LocalTodayUsageReader {
                             if utc.range.contains(date) { utc.add(nil) }
                             return
                         }
-                        if let previous = responses[id] {
-                            // A replay belongs to the earliest occurrence, even across midnight.
-                            responses[id] = ResponseUsage(date: min(previous.date, date),
-                                                          tokens: previous.tokens == tokens ? tokens : nil)
-                        } else {
-                            responses[id] = ResponseUsage(date: date, tokens: tokens)
-                        }
+                        let event = ResponseUsage(date: date, tokens: tokens)
+                        responses[id] = responses[id]?.merging(event) ?? event
                     }
                 }
                 for response in responses.values {
@@ -141,9 +136,13 @@ enum LocalTodayUsageReader {
     /// retained beyond the current line or written by this widget.
     private enum ReadError: Error { case lineTooLarge }
 
-    private struct ResponseUsage {
+    struct ResponseUsage: Equatable {
         let date: Date
         let tokens: Int64?
+
+        func merging(_ other: Self) -> Self {
+            Self(date: min(date, other.date), tokens: tokens == other.tokens ? tokens : nil)
+        }
     }
 
     private static func readUsage(
@@ -164,9 +163,7 @@ enum LocalTodayUsageReader {
             else { return }
 
             let payload = try? decoder.decode(ResponseEvent.self, from: line).payload
-            let id = payload?.responseID?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let tokens = payload?.usage?.totalTokens
-            record(date, id, tokens.flatMap { $0 >= 0 ? $0 : nil })
+            record(date, payload?.id, payload?.count)
         }
 
         try readLines(from: handle, maximumLineBytes: maximumLineBytes, canSkip: {
@@ -174,13 +171,19 @@ enum LocalTodayUsageReader {
         }, consume: consume)
     }
 
-    static func readLines(from handle: FileHandle, maximumLineBytes: Int,
+    static func readLines(from handle: FileHandle, maximumLineBytes: Int, byteCount: UInt64? = nil,
                           canSkip: (Data) -> Bool, consume: (Data) -> Void) throws {
         var buffer = Data()
         var skippingLine = false
-        while true {
-            let chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
-            guard !chunk.isEmpty else { break }
+        var remaining = byteCount
+        while remaining != 0 {
+            let amount = Int(min(remaining ?? 65536, 65536))
+            let chunk = try handle.read(upToCount: amount) ?? Data()
+            if chunk.isEmpty {
+                if remaining != nil { throw CocoaError(.fileReadCorruptFile) }
+                break
+            }
+            if let count = remaining { remaining = count - UInt64(chunk.count) }
             var start = chunk.startIndex
             while start < chunk.endIndex {
                 let newline = chunk[start...].firstIndex(of: 0x0A)
@@ -196,13 +199,13 @@ enum LocalTodayUsageReader {
                     }
                 }
                 guard let newline else { break }
-                if !buffer.isEmpty { consume(buffer) }
+                if !buffer.isEmpty { autoreleasepool { consume(buffer) } }
                 buffer.removeAll(keepingCapacity: true)
                 skippingLine = false
                 start = chunk.index(after: newline)
             }
         }
-        if !buffer.isEmpty { consume(buffer) }
+        if !buffer.isEmpty { autoreleasepool { consume(buffer) } }
     }
 
     /// Verify the root discriminator before discarding the tail of an oversized line.
@@ -229,12 +232,14 @@ private struct EventHeader: Decodable {
     let timestamp: String?
 }
 
-private struct ResponseEvent: Decodable {
+struct ResponseEvent: Decodable {
     let payload: Payload
 
     struct Payload: Decodable {
         let responseID: String?
         let usage: Usage?
+        var id: String? { responseID?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var count: Int64? { usage?.totalTokens.flatMap { $0 >= 0 ? $0 : nil } }
 
         enum CodingKeys: String, CodingKey {
             case responseID = "response_id"

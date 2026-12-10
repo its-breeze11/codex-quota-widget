@@ -821,14 +821,16 @@ private struct UsageHistoryCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: range == .percent ? 6 : 14) {
-            HStack(alignment: .top, spacing: 28) {
-                UsageSummaryMetric(label: "1d 消耗", value: todayLocalTokens, accent: true)
-                UsageSummaryMetric(label: "7d 消耗", value: sevenDayTotal)
-                UsageSummaryMetric(label: "30d 消耗", value: thirtyDayTotal)
-            }
+            if range != .percent {
+                HStack(alignment: .top, spacing: 28) {
+                    UsageSummaryMetric(label: "1d 消耗", value: todayLocalTokens, accent: true)
+                    UsageSummaryMetric(label: "7d 消耗", value: sevenDayTotal)
+                    UsageSummaryMetric(label: "30d 消耗", value: thirtyDayTotal)
+                }
 
-            Divider().opacity(0.35)
-                .padding(.vertical, 2)
+                Divider().opacity(0.35)
+                    .padding(.vertical, 2)
+            }
 
             HStack(spacing: 8) {
                 rangePicker
