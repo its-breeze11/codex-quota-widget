@@ -69,8 +69,10 @@ struct MorningQuota: Identifiable, Equatable {
 
         init(old: Cycle, new: Cycle) {
             let length = new.first.windowMinutes
+            // A full window's deadline can keep moving after the reset was observed.
+            let initialDeadline = new.first.reset ?? new.deadline
             let inferred = length.flatMap { minutes in
-                minutes > 0 ? new.deadline?.addingTimeInterval(-Double(minutes) * 60) : nil
+                minutes > 0 ? initialDeadline?.addingTimeInterval(-Double(minutes) * 60) : nil
             }
             let plausible = inferred.map {
                 $0 >= old.last.time.addingTimeInterval(-1) && $0 <= new.first.time.addingTimeInterval(1)
@@ -113,6 +115,16 @@ struct MorningQuota: Identifiable, Equatable {
                    sample.time < older, abs(end.timeIntervalSince(older)) <= 1 {
                     result.removeLast()
                     result[result.count - 1].samples.append(sample)
+                    continue
+                }
+                // While idle, the reported deadline can advance with each poll, then
+                // settle on first use. A deadline change alone doesn't reset the balance.
+                let previous = result[lastIndex].last
+                if let deadline = result[lastIndex].deadline, sample.time < deadline,
+                   let updated = sample.reset, sample.windowMinutes == previous.windowMinutes,
+                   sample.remaining <= previous.remaining {
+                    result[lastIndex].deadline = updated
+                    result[lastIndex].samples.append(sample)
                     continue
                 }
             }

@@ -16,6 +16,39 @@ final class MorningQuotaTests: XCTestCase {
         MorningQuota.history(asOf: six.addingTimeInterval(sec), samples: samples, tokens: tokens)
     }
 
+    func testRollingFullDeadlineKeepsFirstTokensAndCapacityTogether() {
+        let entries = [sample(-60, 100, 604740), sample(40, 100, 604840),
+                       sample(190, 100, 604990), sample(230, 100, 605010),
+                       sample(300, 99, 605020), sample(420, 99, 605020)]
+        let idle = days(entries, [], at: 190)[6]
+        XCTAssertEqual(idle.segments.count, 1)
+        XCTAssertEqual(idle.percent, 0)
+        let day = days(entries, [token(210, 3), token(240, 7)])[6]
+        XCTAssertEqual(day.segments.map(\.tokens), [10])
+        XCTAssertEqual(day.segments.first?.start, six)
+        XCTAssertEqual(day.percent, 1)
+        XCTAssertEqual(day.segments.first?.capacity, 1000)
+    }
+
+    func testRollingDeadlineRetainsNaturalResetBoundary() {
+        let entries = [sample(0, 80, 120), sample(90, 70, 120),
+                       sample(125, 100, 604920), sample(250, 100, 605050),
+                       sample(310, 95, 605080)]
+        let day = days(entries, [token(110, 30), token(120, 5), token(290, 10)])[6]
+        XCTAssertEqual(day.segments.map(\.tokens), [30, 15])
+        XCTAssertEqual(day.segments.map(\.percent), [10, 5])
+        XCTAssertEqual(day.segments.first?.end, six.addingTimeInterval(120))
+    }
+
+    func testChangedDeadlineNeedsRecoveryBeforeExpiry() {
+        let entries = [sample(0, 80, 3000), sample(100, 78, 3030),
+                       sample(180, 78, 3040), sample(230, 100, 605020),
+                       sample(300, 100, 605100), sample(400, 95, 605100)]
+        let day = days(entries, [token(70, 20), token(210, 10), token(350, 40)])[6]
+        XCTAssertEqual(day.segments.map(\.tokens), [20, 50])
+        XCTAssertEqual(day.segments.map(\.percent), [2, 5])
+    }
+
     func testGapConservesTokensAndIgnoresStaleAndFutureObservations() {
         let entries = [sample(-5, 78, 180), sample(170, 67, 180), sample(190, 67, 180),
                        sample(220, 100, 604995), sample(500, 95, 604995), sample(700, 80, 604995)]
