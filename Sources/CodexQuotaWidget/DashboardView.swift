@@ -751,10 +751,10 @@ private struct ResetCreditsCard: View {
 }
 
 private enum HistoryRange: String, CaseIterable, Identifiable {
+    case percent = "百分比"
     case week = "7 天"
     case month = "30 天"
     case all = "全部"
-    case percent = "百分比"
 
     var id: String { rawValue }
     var dayCount: Int? {
@@ -777,7 +777,7 @@ private struct UsageHistoryCard: View {
     let archiveStatus: ArchiveVerificationStatus
     let verifyArchive: () -> Void
 
-    @State private var range: HistoryRange = .week
+    @State private var range: HistoryRange = .percent
     @State private var visibleHistory: [DailyUsageBucket] = []
     @State private var selectedBucketID: String?
     @State private var showsUsageDetails = false
