@@ -232,6 +232,7 @@ struct CodexAppServerClient {
 
         var didInitialize = false
         var quotaSampledAt: Date?
+        var usageRequestedAt: Date?
         var rateLimits: RateLimitsResponse?
         var usage: TokenUsageResponse?
 
@@ -256,6 +257,9 @@ struct CodexAppServerClient {
                 didInitialize = true
                 try session.send(["method": "initialized"])
                 try session.send(["id": 2, "method": "account/rateLimits/read"])
+                // An in-flight request can span UTC midnight. A later quota
+                // response does not make the usage bucket a completed day.
+                usageRequestedAt = Date()
                 try session.send(["id": 3, "method": "account/usage/read"])
                 continue
             }
@@ -275,11 +279,12 @@ struct CodexAppServerClient {
             }
         }
 
-        guard let rateLimits, let usage, let quotaSampledAt else {
+        guard let rateLimits, let usage, let quotaSampledAt, let usageRequestedAt else {
             throw CodexClientError.malformedResponse
         }
 
-        return DashboardSnapshot(rateLimits: rateLimits, usage: usage, fetchedAt: Date(), quotaSampledAt: quotaSampledAt)
+        return DashboardSnapshot(rateLimits: rateLimits, usage: usage, fetchedAt: Date(),
+                                 quotaSampledAt: quotaSampledAt, usageRequestedAt: usageRequestedAt)
     }
 
     private static func locateCodexExecutable() throws -> URL {

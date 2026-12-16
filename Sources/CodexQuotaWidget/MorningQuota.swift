@@ -40,6 +40,7 @@ struct MorningQuota: Identifiable, Equatable {
     let totalTokens: Int64?
     let percent: Int?
     let partial: Bool
+    let resetCount: Int
     let empty: Bool
     var id: Date { start }
 
@@ -66,6 +67,11 @@ struct MorningQuota: Identifiable, Equatable {
         let exact: Bool
         let inferredStart: Date?
         let missingCycles: Bool
+
+        var boundary: Date {
+            // An exact deadline takes precedence over the one-second clock tolerance.
+            exact ? oldEnd : min(inferredStart ?? newStart, newStart)
+        }
 
         init(old: Cycle, new: Cycle) {
             let length = new.first.windowMinutes
@@ -164,12 +170,16 @@ struct MorningQuota: Identifiable, Equatable {
                 let oldSampleAtStart = exit.map { !$0.exact && $0.oldEnd == start } == true
                 guard low <= high, high > start || oldSampleAtStart || (live && end == start),
                       low < end || live else { continue }
-                let visible = cycle.samples.prefix { $0.time <= high }
+                // A continuing cycle can close on the next 06:00 reading.
+                // A new cycle beginning there belongs only to the new day.
+                let boundary = entry?.boundary
+                let startsNextDay = !live && cycle.first.time == end && (boundary ?? end) >= end
+                let visible = cycle.samples.prefix { $0.time <= high && !startsNextDay }
                 let before = visible.last { $0.time <= start }
                 let last = visible.last
                 let resetInDay = entry.map { change in
-                    let boundary = change.inferredStart ?? change.newStart
-                    return start <= boundary && boundary <= end && (change.exact || change.oldEnd >= start || change.inferredStart != nil)
+                    guard let boundary, period.contains(boundary) else { return false }
+                    return change.exact || change.oldEnd >= start || change.inferredStart != nil
                 } ?? false
                 let opening = resetInDay && entry?.full == true ? 100 : (before ?? visible.first)?.remaining
                 let distinct = resetInDay && entry?.full == true || last?.time != (before ?? visible.first)?.time
@@ -183,6 +193,9 @@ struct MorningQuota: Identifiable, Equatable {
                     if exit == nil, t == cycle.deadline { return false }
                     return true
                 }
+                // A gap may contain real responses before the first sample of
+                // the next window. Retain those, but never invent an empty segment.
+                if visible.isEmpty && records?.isEmpty != false { continue }
                 records?.forEach { consumed.insert($0.offset) }
                 let amount = sum(records?.map(\.element))
                 let incompleteStart = before == nil && !(resetInDay && entry?.full == true)
@@ -209,11 +222,12 @@ struct MorningQuota: Identifiable, Equatable {
             }
             segments.sort { $0.start < $1.start }
             let parts = segments.compactMap(\.percent)
+            let resets = changes.filter { !$0.missingCycles && period.contains($0.boundary) }.count
             incomplete = incomplete || segments.contains { $0.cycle != nil && $0.partial }
             return MorningQuota(start: start, isInProgress: live, sample: sample,
                                 segments: empty ? [] : segments, totalTokens: sum(dayTokens),
                                 percent: empty ? 0 : parts.isEmpty ? nil : parts.reduce(0,+),
-                                partial: !empty && incomplete, empty: empty)
+                                partial: !empty && incomplete, resetCount: empty ? 0 : resets, empty: empty)
         }
         // Retain the last usable estimate through a failed log refresh. Prefer
         // estimates recomputed from current logs whenever the cycle has any.

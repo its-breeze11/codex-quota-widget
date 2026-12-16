@@ -44,8 +44,8 @@ struct MorningQuotaChart: View {
                 HStack(spacing: 8) {
                     Text(Self.date.string(from: selected.start) + (selected.isInProgress ? " · 进行中" : ""))
                         .fontWeight(.semibold)
-                    if selected.segments.compactMap(\.cycle).count > 1 {
-                        Text("重置 \(selected.segments.compactMap(\.cycle).count - 1) 次")
+                    if selected.resetCount > 0 {
+                        Text("重置 \(selected.resetCount) 次")
                     }
                     Text(selected.sample.map { "剩余 \($0.remaining)%" } ?? "剩余 —")
                     Spacer()

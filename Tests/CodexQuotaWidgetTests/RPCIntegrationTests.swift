@@ -9,6 +9,7 @@ final class RPCIntegrationTests: XCTestCase {
             FakeCLIFixture.handshake + "\n" + FakeCLIFixture.results() + "\n" + FakeCLIFixture.hold)
         let snapshot = try await fixture.client().fetchSnapshot()
         XCTAssertEqual(snapshot.rateLimits.primaryRemainingPercent, 79)
+        XCTAssertLessThanOrEqual(snapshot.usageRequestedAt, snapshot.fetchedAt)
         XCTAssertEqual(snapshot.usage.dailyUsageBuckets?.first?.tokens, 17)
         XCTAssertEqual(fixture.text(".arguments"), "app-server --stdio\n")
         let messages = try fixture.text(".requests").split(separator: "\n").map {

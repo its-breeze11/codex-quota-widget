@@ -1,9 +1,10 @@
+import Darwin
 import Foundation
 
 typealias TokenObservation = LocalTodayUsageReader.ResponseUsage
 
-/// The index contains accounting fields only. An archive rename or rewrite
-/// replaces a file's contribution; complete plain JSONL files resume at EOF.
+/// Retain only accounting fields. Growth alone does not prove an append:
+/// a writer can truncate and replace the prefix without changing the inode.
 actor QuotaLogReader {
     struct Result {
         let tokens: [TokenObservation]
@@ -33,11 +34,29 @@ actor QuotaLogReader {
         }
     }
 
+    private struct FileStamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: UInt64
+        let modifiedSeconds, modifiedNanos, changedSeconds, changedNanos: Int
+
+        init(_ handle: FileHandle) throws {
+            var info = stat()
+            guard fstat(handle.fileDescriptor, &info) == 0, info.st_size >= 0 else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            device = info.st_dev
+            inode = info.st_ino
+            size = UInt64(info.st_size)
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanos = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanos = info.st_ctimespec.tv_nsec
+        }
+    }
+
     private struct FileIndex {
-        var inode: UInt64 = 0
-        var size: UInt64 = 0
-        var modified = Date.distantPast
-        var terminated = false
+        let stamp: FileStamp
         var responses: [String: TokenObservation] = [:]
         var invalid: [TokenObservation] = []
         var samples: [QuotaSample] = []
@@ -52,7 +71,61 @@ actor QuotaLogReader {
         return formatter
     }()
 
+    struct Current {
+        let totals: LocalTodayUsageReader.DailyTotals
+        // Compressed files only participate in the 06:00 series. Defer
+        // those reads so the current quota does not wait for decompression.
+        let completeHistory: Result?
+    }
+
+    func current(asOf date: Date, since start: Date, in home: URL) throws -> Current {
+        let logs = try indexedFiles(in: home, includeCompressed: false)
+        var totals = LocalTodayUsageReader.Totals(asOf: date)
+        for observation in logs.responses.values { totals.add(observation) }
+        for index in logs.entries {
+            for missing in index.invalid { totals.add(missing) }
+        }
+        return Current(totals: totals.value,
+                       completeHistory: logs.deferred ? nil : logs.history(since: start))
+    }
+
     func read(since start: Date, in home: URL) throws -> Result {
+        try indexedFiles(in: home, includeCompressed: true).history(since: start)
+    }
+
+    private struct IndexedFiles {
+        var entries: [FileIndex] = []
+        var responses: [String: TokenObservation] = [:]
+        var deferred = false
+
+        mutating func add(_ index: FileIndex) {
+            entries.append(index)
+            for (id, event) in index.responses {
+                responses[id] = responses[id]?.merging(event) ?? event
+            }
+        }
+
+        func history(since start: Date) -> Result {
+            var tokens: [TokenObservation] = []
+            var samples: [QuotaSample] = []
+            var predecessor: QuotaSample?
+            for index in entries {
+                tokens += index.invalid.filter { $0.date >= start }
+                if index.responses.isEmpty {
+                    tokens += index.legacyCounts.filter { $0 >= start }.map { TokenObservation(date: $0, tokens: nil) }
+                }
+                for sample in index.samples {
+                    if sample.time >= start { samples.append(sample) }
+                    else if sample.time > (predecessor?.time ?? .distantPast) { predecessor = sample }
+                }
+            }
+            if let predecessor { samples.append(predecessor) }
+            tokens += responses.values.filter { $0.date >= start }
+            return Result(tokens: tokens, samples: samples)
+        }
+    }
+
+    private func indexedFiles(in home: URL, includeCompressed: Bool) throws -> IndexedFiles {
         let active = home.appendingPathComponent("sessions")
         let archive = home.appendingPathComponent("archived_sessions")
         guard [active, archive].contains(where: { FileManager.default.fileExists(atPath: $0.path) })
@@ -60,47 +133,28 @@ actor QuotaLogReader {
         let files = try LocalTodayUsageReader.rolloutFiles(in: active, archivedDirectory: archive, includeCompressed: true)
         let visible = Set(files)
         cache = cache.filter { visible.contains($0.key) }
+        var logs = IndexedFiles()
         for file in files {
+            if file.pathExtension == "zst", !includeCompressed {
+                logs.deferred = true
+                continue
+            }
             try autoreleasepool { try update(file, archive: archive) }
+            guard let index = cache[file] else { throw CocoaError(.fileReadUnknown) }
+            logs.add(index)
         }
-        var responses: [String: TokenObservation] = [:]
-        var tokens: [TokenObservation] = []
-        var samples: [QuotaSample] = []
-        var predecessor: QuotaSample?
-        for index in cache.values {
-            for (id, event) in index.responses {
-                responses[id] = responses[id]?.merging(event) ?? event
-            }
-            tokens += index.invalid.filter { $0.date >= start }
-            if index.responses.isEmpty {
-                tokens += index.legacyCounts.filter { $0 >= start }.map { TokenObservation(date: $0, tokens: nil) }
-            }
-            for sample in index.samples {
-                if sample.time >= start { samples.append(sample) }
-                else if sample.time > (predecessor?.time ?? .distantPast) { predecessor = sample }
-            }
-        }
-        if let predecessor { samples.append(predecessor) }
-        tokens += responses.values.filter { $0.date >= start }
-        return Result(tokens: tokens, samples: samples)
+        return logs
     }
 
     private func update(_ file: URL, archive: URL) throws {
-        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
-        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-        let date = attrs[.modificationDate] as? Date ?? .distantPast
-        let previous = cache[file]
-        if let previous, previous.inode == inode, previous.modified == date, previous.size == size { return }
+        // Open even a cache hit. A source that can no longer be read
+        // cannot contribute a complete current observation.
         let handle = try LocalTodayUsageReader.openRollout(file, archivedDirectory: archive)
         defer { try? handle.close() }
-        var index = FileIndex()
-        if let previous, file.pathExtension == "jsonl", previous.inode == inode,
-           previous.terminated, previous.size < size {
-            index = previous
-            try handle.seek(toOffset: index.size)
-        }
-        let byteCount = file.pathExtension == "jsonl" ? size - index.size : nil
+        let stamp = try FileStamp(handle)
+        if cache[file]?.stamp == stamp { return }
+        var index = FileIndex(stamp: stamp)
+        let byteCount = file.pathExtension == "jsonl" ? stamp.size : nil
         try Self.withStream(file, handle) { stream in
             try LocalTodayUsageReader.readLines(from: stream, maximumLineBytes: 8 * 1024 * 1024, byteCount: byteCount, canSkip: { prefix in
                 guard let type = LocalTodayUsageReader.knownRootType(prefix) else { return false }
@@ -108,14 +162,8 @@ actor QuotaLogReader {
                 return type != "token_usage_record"
             }) { line in consume(line, into: &index) }
         }
-        index.inode = inode
-        index.modified = date
-        index.size = size
-        index.terminated = false
-        if file.pathExtension == "jsonl", size > 0 {
-            try handle.seek(toOffset: size - 1)
-            index.terminated = try handle.read(upToCount: 1)?.first == 10
-        }
+        // A moving input gets another chance on the next observation.
+        guard try FileStamp(handle) == stamp else { throw CocoaError(.fileReadUnknown) }
         cache[file] = index
     }
 

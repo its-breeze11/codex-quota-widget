@@ -20,6 +20,18 @@ struct RateLimitWindow: Codable, Equatable {
     }
 }
 
+/// Every compact indicator uses the same scale as the numeric balance.
+struct QuotaLevel {
+    let remaining: Int?
+
+    init(_ value: Int?) {
+        remaining = value.map { min(100, max(0, $0)) }
+    }
+
+    var fraction: CGFloat { CGFloat(remaining ?? 0) / 100 }
+    var text: String { remaining.map { "\($0)%" } ?? "--" }
+}
+
 /// 额度重置时间的分钟级倒计时文案，纯本地计算，由界面按分钟节拍驱动。
 enum ResetCountdownFormatter {
     static func string(resetDate: Date, now: Date) -> String {
@@ -157,6 +169,10 @@ struct DailyUsageBucket: Codable, Equatable, Identifiable {
 
     var date: Date? { Self.utcDate(for: startDate) }
 
+    func sourceDescription(snapshotDay: String) -> String {
+        startDate == snapshotDay ? "快照当日 · 本机统计（UTC）" : "已结束日 · Codex（UTC）"
+    }
+
     var isValid: Bool { tokens >= 0 && date != nil }
 
     static func utcDayKey(for date: Date = .now) -> String {
@@ -184,6 +200,13 @@ struct UsageWindowCalculation: Equatable {
     let endDate: String?
     let buckets: [DailyUsageBucket]
 
+    var displayedTotal: Int64? { buckets.isEmpty ? nil : totalTokens }
+
+    var summaryLabel: String {
+        guard !buckets.isEmpty, buckets.count < dayCount else { return "\(dayCount)d 消耗" }
+        return "\(dayCount)d · 已记 \(buckets.count) 天"
+    }
+
     var totalTokens: Int64? {
         var total: Int64 = 0
         for bucket in buckets {
@@ -193,6 +216,51 @@ struct UsageWindowCalculation: Equatable {
             total = next
         }
         return total
+    }
+}
+
+/// Daily marks are centered on UTC midnight. A missing day has neither a line nor a hover target.
+struct UsageHistoryPlot {
+    struct Point: Identifiable {
+        var id: String { bucket.id }
+        let bucket: DailyUsageBucket
+        let date: Date
+        let segment: Int
+        let isolated: Bool
+    }
+
+    static let halfDay: TimeInterval = 12 * 60 * 60
+    let points: [Point]
+    private let byDate: [Date: DailyUsageBucket]
+
+    // The display archive already guarantees one value per UTC day, in chronological order.
+    init(_ history: [DailyUsageBucket]) {
+        var days: [Date: DailyUsageBucket] = [:]
+        var dates: [Date] = []
+        for bucket in history {
+            if let date = bucket.date {
+                days[date] = bucket
+                dates.append(date)
+            }
+        }
+
+        var segment = 0
+        let day = Self.halfDay * 2
+        self.byDate = days
+        self.points = dates.compactMap { date in
+            guard let bucket = days[date] else { return nil }
+            let starts = days[date.addingTimeInterval(-day)] == nil
+            if starts { segment += 1 }
+            let isolated = starts && days[date.addingTimeInterval(day)] == nil
+            return Point(bucket: bucket, date: date, segment: segment, isolated: isolated)
+        }
+    }
+
+    func bucket(at position: Date) -> DailyUsageBucket? {
+        // At the exact midpoint between ticks the next date takes over.
+        let day = Self.halfDay * 2
+        let slot = ((position.timeIntervalSince1970 + Self.halfDay) / day).rounded(.down)
+        return byDate[Date(timeIntervalSince1970: slot * day)]
     }
 }
 
@@ -234,33 +302,53 @@ enum UsageRollingWindow {
 }
 
 enum UsageArchivePolicy {
+    enum Failure: LocalizedError {
+        case invalidBucket, conflictingTotals, invalidWindow, missingHistory, noStore, dayChanged
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidBucket: return "每日统计含无效日期或计数"
+            case .conflictingTotals: return "同一 UTC 日有不同用量，未写入本批归档"
+            case .invalidWindow: return "核对日期范围无效"
+            case .missingHistory: return "未收到逐日用量"
+            case .noStore: return "本地归档不可用"
+            case .dayChanged: return "读取跨越 UTC 零点，下次刷新再核对"
+            }
+        }
+    }
+
+    // Validate a complete batch before comparing with local values. Filtering
+    // unchanged rows first could select a different winner on each refresh.
+    static func unique(_ rows: [DailyUsageBucket]) throws -> [DailyUsageBucket] {
+        var totals: [String: Int64] = [:]
+        var result: [DailyUsageBucket] = []
+        for row in rows {
+            guard row.isValid else { throw Failure.invalidBucket }
+            if let prior = totals[row.startDate] {
+                guard prior == row.tokens else { throw Failure.conflictingTotals }
+            } else {
+                totals[row.startDate] = row.tokens
+                result.append(row)
+            }
+        }
+        return result
+    }
+
     static func completedBuckets(
         from codexHistory: [DailyUsageBucket],
         currentDay: String,
         recentDays: Int? = nil
-    ) -> [DailyUsageBucket] {
-        let completed = codexHistory.filter { $0.startDate < currentDay }
-        guard
-            let recentDays,
-            recentDays > 0,
-            let currentDate = DailyUsageBucket.utcDate(for: currentDay)
-        else {
-            return completed
+    ) throws -> [DailyUsageBucket] {
+        guard let date = DailyUsageBucket.utcDate(for: currentDay) else { throw Failure.invalidWindow }
+        var lower = ""
+        if let recentDays {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+            guard recentDays > 0, let start = calendar.date(byAdding: .day, value: -recentDays, to: date),
+                  start < date else { throw Failure.invalidWindow }
+            lower = DailyUsageBucket.utcDayKey(for: start)
         }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        guard let lowerBound = calendar.date(
-                byAdding: .day,
-                value: -recentDays,
-                to: currentDate
-        ) else {
-            return completed
-        }
-
-        return completed.filter { bucket in
-            guard let date = bucket.date else { return false }
-            return date >= lowerBound
-        }
+        return try unique(codexHistory.filter { $0.startDate >= lower && $0.startDate < currentDay })
     }
 
     static func displayedHistory(
@@ -278,11 +366,11 @@ enum UsageArchivePolicy {
         codexHistory: [DailyUsageBucket],
         currentDay: String,
         recentDays: Int? = nil
-    ) -> [DailyUsageBucket] {
+    ) throws -> [DailyUsageBucket] {
         let archivedTokens = archive.reduce(into: [String: Int64]()) { values, bucket in
             values[bucket.startDate] = bucket.tokens
         }
-        return completedBuckets(
+        return try completedBuckets(
             from: codexHistory,
             currentDay: currentDay,
             recentDays: recentDays
@@ -294,9 +382,33 @@ enum UsageArchivePolicy {
 
 enum ArchiveVerificationStatus: Equatable {
     case idle
+    case queued
     case verifying
     case completed(checkedDays: Int, repairedDays: Int)
     case failed(String)
+
+    var inProgress: Bool { self == .queued || self == .verifying }
+
+    func feedback(historyWarning: String?) -> String? {
+        if inProgress { return message }
+        if case .failed(let reason) = self {
+            if let historyWarning, historyWarning != reason {
+                return "核验未完成 · \(reason) · \(historyWarning)"
+            }
+            return message
+        }
+        return historyWarning ?? message
+    }
+
+    var message: String? {
+        switch self {
+        case .idle: return nil
+        case .queued: return "本次刷新后核验全部已结束日"
+        case .verifying: return "正在核验全部已结束日…"
+        case let .completed(checked, repaired): return "已核验 \(checked) 天，修复 \(repaired) 天"
+        case .failed(let reason): return "核验未完成 · \(reason)"
+        }
+    }
 }
 
 struct TokenUsageResponse: Codable, Equatable {
@@ -309,14 +421,17 @@ struct DashboardSnapshot: Equatable {
     let usage: TokenUsageResponse
     let fetchedAt: Date
     let quotaSampledAt: Date
+    let usageRequestedAt: Date
 }
 
 extension Int64 {
     var millionTokenCount: String {
-        millionTokenNumber + "M"
+        // Small but non-zero totals must remain distinguishable from zero.
+        (-10_000..<10_000).contains(self) ? String(self) : millionTokenNumber + "M"
     }
 
     var millionTokenNumber: String {
+        if self > 0 && self < 5_000 { return "<0.01" }
         let millions = Double(self) / 1_000_000
         let magnitude = abs(millions)
         if magnitude >= 100 {

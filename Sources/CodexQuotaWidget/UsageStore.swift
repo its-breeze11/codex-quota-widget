@@ -67,7 +67,9 @@ actor UsageStore {
         sqlite3_close(database)
     }
 
-    func merge(_ buckets: [DailyUsageBucket]) throws {
+    func merge(_ rows: [DailyUsageBucket]) throws {
+        let buckets = try UsageArchivePolicy.unique(rows)
+        guard !buckets.isEmpty else { return }
         guard let database else { throw UsageStoreError.open("数据库未初始化") }
         let sql = """
             INSERT INTO daily_usage(date, tokens, fetched_at)
@@ -82,10 +84,6 @@ actor UsageStore {
         }
         defer { sqlite3_finalize(statement) }
 
-        guard buckets.allSatisfy(\.isValid) else {
-            throw UsageStoreError.execute("每日统计含无效日期或计数")
-        }
-        guard !buckets.isEmpty else { return }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         try execute("BEGIN IMMEDIATE")
         do {

@@ -319,6 +319,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func observeViewModel() {
         viewModel.$snapshot
+            .combineLatest(viewModel.$errorMessage)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self else { return }

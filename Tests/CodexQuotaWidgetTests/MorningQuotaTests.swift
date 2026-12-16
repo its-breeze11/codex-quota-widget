@@ -150,6 +150,8 @@ final class MorningQuotaTests: XCTestCase {
         XCTAssertEqual(result[6].segments.map(\.tokens),[15])
         XCTAssertEqual(result[6].percent,10)
         XCTAssertEqual(result[6].segments[0].capacity,150)
+        XCTAssertEqual(result[5].resetCount, 0)
+        XCTAssertEqual(result[6].resetCount, 1)
     }
 
     func testMissingTokensReuseOnlyTheSameCycleEstimate() {
@@ -193,5 +195,155 @@ final class MorningQuotaTests: XCTestCase {
         let history = try await store.quotaHistory(asOf:six.addingTimeInterval(300),tokens:replay.tokens)
         XCTAssertEqual(history.last?.totalTokens,30)
         XCTAssertEqual(history.last?.sample?.remaining,91)
+    }
+
+    func testResetBeforeDeadlineAtExactlySixCannotChargeBothDays() {
+        let events = [sample(-86400, 80, 5000), sample(-60, 70, 5000),
+                      sample(0, 95, 604800), sample(120, 90, 604800)]
+        let result = days(events, [token(-100, 10), token(0, 5), token(120, 5)])
+        XCTAssertEqual(result.suffix(2).map(\.totalTokens), [10, 10])
+        XCTAssertEqual(result.suffix(2).map(\.percent), [10, 10])
+        XCTAssertEqual(result[5].segments.compactMap(\.percent), [10])
+        XCTAssertNotEqual(result[5].sample?.remaining, 95)
+        XCTAssertEqual(result[6].segments.first?.opening, 100)
+    }
+
+    func testSameCycleEndpointAtSixStillClosesPriorDay() {
+        let events = [sample(-86400, 80, 5000), sample(-60, 70, 5000),
+                      sample(0, 68, 5000), sample(120, 64, 5000)]
+        let result = days(events, [token(-5, 120), token(0, 40)])
+        XCTAssertEqual(result.suffix(2).map(\.percent), [12, 4])
+        XCTAssertEqual(result.suffix(2).map(\.totalTokens), [120, 40])
+    }
+
+    func testNextCycleCannotCreateAnEmptySegmentBeforeSix() {
+        for delay in [0.0, 1.0, 2.0] {
+            let events = [sample(-86400, 80, 5000), sample(-60, 70, 5000),
+                          sample(delay, 95, 604800), sample(120, 90, 604800)]
+            let result = MorningQuota.history(asOf: six.addingTimeInterval(240),
+                                               samples: events, tokens: [])
+            XCTAssertEqual(result[5].segments.count, 1)
+            XCTAssertFalse(result[5].partial)
+            XCTAssertEqual(result[5].resetCount, 0)
+            XCTAssertEqual(result[6].resetCount, 1)
+            XCTAssertEqual(result.suffix(2).map(\.percent), [10,10])
+        }
+    }
+
+    private func eventRecord(_ id: String, _ total: Int) -> String {
+        #"{"timestamp":"2031-01-02T00:01:00Z","type":"token_usage_record","payload":{"response_id":"\#(id)","usage":{"total_tokens":\#(total)}}}"# + "\n"
+    }
+
+    func testRewriteThenGrowthDoesNotReuseThePreviousPrefix() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let dir = home.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("sample.jsonl")
+        try Data(eventRecord("a", 10).utf8).write(to: file)
+        let reader = QuotaLogReader()
+        let start = try XCTUnwrap(DailyUsageBucket.utcDate(for: "2031-01-02"))
+        let first = try await reader.read(since: start, in: home)
+        XCTAssertEqual(first.tokens.compactMap(\.tokens), [10])
+        let h = try FileHandle(forWritingTo: file)
+        try h.truncate(atOffset: 0)
+        try h.write(contentsOf: Data((eventRecord("b", 40) + eventRecord("c", 12)).utf8))
+        try h.close()
+        let next = try await reader.read(since: start, in: home)
+        let fresh = try await QuotaLogReader().read(since: start, in: home)
+        XCTAssertEqual(fresh.tokens.compactMap(\.tokens).sorted(), [12, 40])
+        XCTAssertEqual(next.tokens.compactMap(\.tokens).sorted(), fresh.tokens.compactMap(\.tokens).sorted())
+        XCTAssertEqual(LocalTodayUsageReader.usage(for: "2031-01-02", in: dir), 52)
+    }
+
+    func testWarmIndexCannotReturnUnreadableContributions() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let dir = home.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("sample.jsonl")
+        try Data(eventRecord("a", 10).utf8).write(to: file)
+        let reader = QuotaLogReader()
+        let start = try XCTUnwrap(DailyUsageBucket.utcDate(for: "2031-01-02"))
+        _ = try await reader.read(since: start, in: home)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path) }
+        XCTAssertThrowsError(try FileHandle(forReadingFrom: file))
+        do {
+            _ = try await reader.read(since: start, in: home)
+            XCTFail("Unreadable input must not be reported as a complete index")
+        } catch {}
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        let restored = try await reader.read(since: start, in: home)
+        XCTAssertEqual(restored.tokens.compactMap(\.tokens), [10])
+    }
+
+    func testIndexedAndStreamingDaysAgreeForReplayAndPartialFailures() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let dir = home.appendingPathComponent("sessions")
+        let archive = home.appendingPathComponent("archived_sessions")
+        for folder in [dir, archive] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let reader = QuotaLogReader()
+        let now = try XCTUnwrap(DailyUsageBucket.utcDate(for: "2031-01-02")).addingTimeInterval(7200)
+        let prior = eventRecord("previous", 6).replacingOccurrences(of: "02T00:01", with: "01T23:01")
+        let duplicate = eventRecord("previous", 6)
+        let file = dir.appendingPathComponent("active.jsonl")
+        let other = archive.appendingPathComponent("archived.jsonl")
+        try Data((prior + eventRecord("local", 10)).utf8).write(to: file)
+        try Data(duplicate.utf8).write(to: other)
+        func check(_ beijing: Int64?, _ utc: Int64?, complete: Bool = true) async throws {
+            let indexed = try await reader.current(asOf: now, since: six, in: home)
+            let streamed = LocalTodayUsageReader.usage(asOf: now, in: dir, archivedDirectory: archive)
+            XCTAssertEqual(indexed.totals.beijing, beijing)
+            XCTAssertEqual(indexed.totals.utc, utc)
+            XCTAssertEqual(indexed.totals.beijing, streamed.beijing)
+            XCTAssertEqual(indexed.totals.utc, streamed.utc)
+            XCTAssertEqual(indexed.completeHistory != nil, complete)
+            if let log = indexed.completeHistory {
+                let fresh = try await QuotaLogReader().read(since: six, in: home)
+                XCTAssertEqual(log.tokens.sorted { $0.date < $1.date }, fresh.tokens.sorted { $0.date < $1.date })
+            }
+        }
+        try await check(16, 10)
+        let compressed = archive.appendingPathComponent("different.jsonl.zst")
+        try Data("not a compressed archive".utf8).write(to: compressed)
+        try await check(16, 10, complete: false)
+        try FileManager.default.removeItem(at: compressed)
+        let h = try FileHandle(forWritingTo: other)
+        try h.seekToEnd()
+        try h.write(contentsOf: Data(eventRecord("previous", 8).utf8))
+        try h.close()
+        try await check(nil, 10)
+        try FileManager.default.removeItem(at: other)
+        try await check(16, 10)
+        try FileManager.default.moveItem(at: file, to: other)
+        try await check(16, 10)
+        try FileManager.default.removeItem(at: other)
+        try await check(nil, nil)
+    }
+
+    func testQuietZeroLegacyAndOversizedTotalsStayDistinct() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let dir = home.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let reader = QuotaLogReader()
+        let now = try XCTUnwrap(DailyUsageBucket.utcDate(for: "2031-01-02")).addingTimeInterval(7200)
+        let file = dir.appendingPathComponent("active.jsonl")
+        let legacy = #"{"timestamp":"2031-01-02T00:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":12}}}}"#
+        for (line, wanted) in [("", nil as Int64?), (legacy, nil), (eventRecord("a", 0), 0),
+                               (eventRecord("", 1), nil), (eventRecord("a", Int.max) + eventRecord("b", 1), nil)] {
+            try Data(line.utf8).write(to: file)
+            let indexed = try await reader.current(asOf: now, since: six, in: home)
+            XCTAssertEqual(indexed.totals.utc, wanted)
+            XCTAssertEqual(indexed.totals.beijing, wanted)
+            if line == legacy {
+                XCTAssertEqual(indexed.completeHistory?.tokens.count, 1)
+                XCTAssertNil(indexed.completeHistory?.tokens.first?.tokens)
+            }
+        }
     }
 }

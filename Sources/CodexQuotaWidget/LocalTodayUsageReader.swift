@@ -5,9 +5,11 @@ import Foundation
 enum LocalTodayUsageReader {
     typealias DailyTotals = (beijing: Int64?, utc: Int64?)
 
-    static func usage(asOf date: Date) async -> DailyTotals {
+    static func usage(
+        asOf date: Date,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+    ) async -> DailyTotals {
         await Task.detached(priority: .utility) {
-            let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
             return usage(asOf: date, in: home.appendingPathComponent("sessions"),
                          archivedDirectory: home.appendingPathComponent("archived_sessions"))
         }.value
@@ -44,6 +46,23 @@ enum LocalTodayUsageReader {
         }
     }
 
+    struct Totals {
+        private var beijing: DayTotal
+        private var utc: DayTotal
+
+        init(asOf date: Date) {
+            beijing = DayTotal(containing: date, timeZone: TimeZone(secondsFromGMT: 8 * 3600)!)
+            utc = DayTotal(containing: date, timeZone: TimeZone(secondsFromGMT: 0)!)
+        }
+
+        mutating func add(_ response: ResponseUsage) {
+            if beijing.range.contains(response.date) { beijing.add(response.tokens) }
+            if utc.range.contains(response.date) { utc.add(response.tokens) }
+        }
+
+        var value: DailyTotals { (beijing.value, utc.value) }
+    }
+
     static func usage(
         asOf date: Date, in sessionsDirectory: URL, archivedDirectory: URL? = nil,
         maximumLineBytes: Int = 8 * 1024 * 1024
@@ -54,27 +73,22 @@ enum LocalTodayUsageReader {
         for attempt in 0..<2 {
             do {
                 let files = try rolloutFiles(in: sessionsDirectory, archivedDirectory: archivedDirectory)
-                var beijing = DayTotal(containing: date, timeZone: TimeZone(secondsFromGMT: 8 * 3600)!)
-                var utc = DayTotal(containing: date, timeZone: TimeZone(secondsFromGMT: 0)!)
+                var totals = Totals(asOf: date)
                 var responses: [String: ResponseUsage] = [:]
                 for file in files {
                     let handle = try openRollout(file, archivedDirectory: archivedDirectory)
                     defer { try? handle.close() }
                     try readUsage(from: handle, maximumLineBytes: maximumLineBytes) { date, id, tokens in
                         guard let id, !id.isEmpty else {
-                            if beijing.range.contains(date) { beijing.add(nil) }
-                            if utc.range.contains(date) { utc.add(nil) }
+                            totals.add(ResponseUsage(date: date, tokens: nil))
                             return
                         }
                         let event = ResponseUsage(date: date, tokens: tokens)
                         responses[id] = responses[id]?.merging(event) ?? event
                     }
                 }
-                for response in responses.values {
-                    if beijing.range.contains(response.date) { beijing.add(response.tokens) }
-                    if utc.range.contains(response.date) { utc.add(response.tokens) }
-                }
-                return (beijing.value, utc.value)
+                for response in responses.values { totals.add(response) }
+                return totals.value
             } catch let error as CocoaError where attempt == 0 && error.isMissingRollout {
                 continue
             } catch {

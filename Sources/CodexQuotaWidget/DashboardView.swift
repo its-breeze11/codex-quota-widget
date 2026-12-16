@@ -55,11 +55,13 @@ struct DashboardView: View {
                             if presentation.isChartVisible {
                                 UsageHistoryCard(
                                     history: viewModel.history,
+                                    snapshotDay: DailyUsageBucket.utcDayKey(for: snapshot.fetchedAt),
+                                    historyWarning: viewModel.historyWarning,
                                     morningHistory: viewModel.morningHistory,
                                     morningHistoryNote: viewModel.morningHistoryNote,
                                     todayLocalTokens: viewModel.todayLocalTokens,
                                     summary: snapshot.usage.summary,
-                                    chartHeight: max(80, geometry.size.height - 205),
+                                    chartHeight: max(54, geometry.size.height - 175),
                                     detailsSheetHeight: presentation.panelHeight,
                                     archiveStatus: viewModel.archiveVerificationStatus,
                                     verifyArchive: viewModel.verifyArchive
@@ -208,6 +210,7 @@ struct DashboardView: View {
                 Image(systemName: "arrow.clockwise")
             }
             .buttonStyle(.plain)
+            .disabled(viewModel.isRefreshing || viewModel.isInstallingCLI)
             .help("立即刷新")
         }
         .padding(.horizontal, 16)
@@ -222,7 +225,7 @@ struct DashboardView: View {
                 .monospacedDigit()
             Spacer(minLength: 0)
             if let date = viewModel.lastUpdated {
-                Text("更新于 \(date.formatted(date: .omitted, time: .shortened))")
+                Text("更新于 \(date.formatted(date: viewModel.isStale ? .numeric : .omitted, time: .shortened))")
             } else {
                 Text("每 60 秒自动刷新")
             }
@@ -230,7 +233,7 @@ struct DashboardView: View {
                 .buttonStyle(.plain)
         }
         .font(.caption2)
-        .foregroundStyle(.tertiary)
+        .foregroundStyle(UsagePalette.muted)
         .padding(.horizontal, 2)
     }
 }
@@ -246,14 +249,14 @@ private struct FloatingQuotaBall: View {
         ZStack {
             if let remaining = viewModel.primaryRemainingPercent {
                 LiquidGlassSphere(
-                    level: CGFloat(remaining) / 100,
+                    level: viewModel.level.fraction,
                     baseColor: QuotaProgressColors.color(for: remaining)
                 )
                 .overlay {
                     VStack(spacing: 4) {
                         Text("\(remaining)%")
                             .font(.system(size: 16, weight: .bold, design: .rounded))
-                        Text(viewModel.todayLocalTokens?.millionTokenNumber ?? "--")
+                        Text(viewModel.isStale ? "旧数据" : (viewModel.todayLocalTokens?.millionTokenNumber ?? "--"))
                             .font(.system(size: 10, weight: .medium, design: .rounded))
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
@@ -313,7 +316,11 @@ private struct FloatingQuotaBall: View {
                     hasMoved = false
                 }
         )
+        .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
+        .accessibilityLabel("展开用量面板")
+        .accessibilityValue(viewModel.statusTitle)
+        .accessibilityAction(.default) { expand() }
         .help("点击展开，拖动移动悬浮球")
         .preferredColorScheme(.dark)
     }
@@ -334,11 +341,7 @@ private struct FloatingProgressBar: View {
         viewModel.primaryRemainingPercent
     }
 
-    private var fillRatio: CGFloat {
-        guard let r = remaining else { return 0.15 }
-        let displayed = r >= 50 ? r : 100 - r
-        return CGFloat(displayed) / 100
-    }
+    private var fillRatio: CGFloat { viewModel.level.fraction }
 
     private var progressColor: Color {
         guard let r = remaining else { return UsagePalette.blue }
@@ -346,8 +349,7 @@ private struct FloatingProgressBar: View {
     }
 
     private var percentageText: String {
-        guard let r = remaining else { return "--" }
-        return "\(r)%"
+        (viewModel.isStale ? "旧数据 " : "") + viewModel.level.text
     }
 
     var body: some View {
@@ -416,7 +418,11 @@ private struct FloatingProgressBar: View {
                     hasMoved = false
                 }
         )
+        .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
+        .accessibilityLabel("返回用量面板")
+        .accessibilityValue(viewModel.statusTitle)
+        .accessibilityAction(.default) { switchToPanel() }
         .help("点击返回面板，拖动移动进度条")
         .preferredColorScheme(.dark)
     }
@@ -609,9 +615,9 @@ private struct QuotaCard: View {
                 Text("剩余 \(window.remainingPercent)%")
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .foregroundStyle(UsagePalette.blue)
-                .monospacedDigit()
+                    .monospacedDigit()
 
-                Text("已用 \(window.usedPercent)%")
+                Text("已用 \(100 - window.remainingPercent)%")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -662,26 +668,7 @@ private struct QuotaProgressBar: View {
     let remainingPercent: Int
     let color: Color
 
-    private var clampedRemaining: Int {
-        min(max(remainingPercent, 0), 100)
-    }
-
-    private var showsRemaining: Bool {
-        clampedRemaining >= 50
-    }
-
-    private var progress: CGFloat {
-        let displayedPercent = showsRemaining
-            ? clampedRemaining
-            : 100 - clampedRemaining
-        return CGFloat(displayedPercent) / 100
-    }
-
-    private var accessibilityDescription: String {
-        showsRemaining
-            ? "额度剩余 \(clampedRemaining)%"
-            : "额度已使用 \(100 - clampedRemaining)%"
-    }
+    private var level: QuotaLevel { QuotaLevel(remainingPercent) }
 
     var body: some View {
         GeometryReader { geometry in
@@ -690,12 +677,12 @@ private struct QuotaProgressBar: View {
                     .fill(UsagePalette.progressTrack)
                 Capsule()
                     .fill(color)
-                    .frame(width: geometry.size.width * progress)
+                    .frame(width: geometry.size.width * level.fraction)
             }
         }
         .frame(height: 7)
-        .accessibilityLabel(accessibilityDescription)
-        .accessibilityValue("\(Int(progress * 100))%")
+        .accessibilityLabel("额度剩余")
+        .accessibilityValue(level.text)
     }
 }
 
@@ -709,7 +696,7 @@ private struct ResetCreditsCard: View {
                     .font(.headline)
                 Text("（仅展示近 3 次）")
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(UsagePalette.muted)
                 Spacer()
                 Text(ResetCreditsPresentation.countText(summary))
                     .font(.subheadline.weight(.semibold))
@@ -768,6 +755,8 @@ private enum HistoryRange: String, CaseIterable, Identifiable {
 
 private struct UsageHistoryCard: View {
     let history: [DailyUsageBucket]
+    let snapshotDay: String
+    let historyWarning: String?
     let morningHistory: [MorningQuota]
     let morningHistoryNote: String?
     let todayLocalTokens: Int64?
@@ -778,8 +767,8 @@ private struct UsageHistoryCard: View {
     let verifyArchive: () -> Void
 
     @State private var range: HistoryRange = .percent
-    @State private var visibleHistory: [DailyUsageBucket] = []
-    @State private var selectedBucketID: String?
+    @State private var plot = UsageHistoryPlot([])
+    @State private var selectedBucket: DailyUsageBucket?
     @State private var showsUsageDetails = false
 
     private var sevenDayCalculation: UsageWindowCalculation {
@@ -790,33 +779,22 @@ private struct UsageHistoryCard: View {
         UsageRollingWindow.calculate(days: 30, from: history)
     }
 
-    private var sevenDayTotal: Int64? {
-        sevenDayCalculation.endDate == nil ? nil : sevenDayCalculation.totalTokens
+    private var archiveMessage: String? {
+        archiveStatus.feedback(historyWarning: historyWarning)
     }
 
-    private var thirtyDayTotal: Int64? {
-        thirtyDayCalculation.endDate == nil ? nil : thirtyDayCalculation.totalTokens
+    private var historyEnd: String? {
+        guard range != .percent, let date = sevenDayCalculation.endDate, date != snapshotDay else { return nil }
+        return date
     }
 
     private func updateVisibleHistory() {
         if let dayCount = range.dayCount {
-            visibleHistory = UsageRollingWindow.calculate(days: dayCount, from: history).buckets
+            plot = UsageHistoryPlot(UsageRollingWindow.calculate(days: dayCount, from: history).buckets)
         } else {
-            visibleHistory = history
+            plot = UsageHistoryPlot(history)
         }
-        selectedBucketID = nil
-    }
-
-    private var selectedBucket: DailyUsageBucket? {
-        guard let selectedBucketID else { return nil }
-        return visibleHistory.first { $0.id == selectedBucketID }
-    }
-
-    private func nearestBucket(to date: Date) -> DailyUsageBucket? {
-        visibleHistory.min {
-            abs(($0.date ?? .distantPast).timeIntervalSince(date)) <
-                abs(($1.date ?? .distantPast).timeIntervalSince(date))
-        }
+        selectedBucket = nil
     }
 
     var body: some View {
@@ -824,51 +802,78 @@ private struct UsageHistoryCard: View {
             if range != .percent {
                 HStack(alignment: .top, spacing: 28) {
                     UsageSummaryMetric(label: "1d 消耗", value: todayLocalTokens, accent: true)
-                    UsageSummaryMetric(label: "7d 消耗", value: sevenDayTotal)
-                    UsageSummaryMetric(label: "30d 消耗", value: thirtyDayTotal)
+                    UsageSummaryMetric(label: sevenDayCalculation.summaryLabel, value: sevenDayCalculation.displayedTotal)
+                    UsageSummaryMetric(label: thirtyDayCalculation.summaryLabel, value: thirtyDayCalculation.displayedTotal)
                 }
 
                 Divider().opacity(0.35)
                     .padding(.vertical, 2)
             }
 
-            HStack(spacing: 8) {
-                rangePicker
-                Spacer(minLength: 8)
-                detailsButton
-                verifyButton
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    rangePicker
+                    Spacer(minLength: 8)
+                    detailsButton
+                    verifyButton
+                }
+                if archiveMessage != nil || historyEnd != nil {
+                    HStack {
+                        if let message = archiveMessage {
+                            Text(message)
+                                .foregroundStyle(historyWarning == nil ? Color.secondary : Color.orange)
+                                .lineLimit(1)
+                                .help(message)
+                        }
+                        Spacer(minLength: 4)
+                        if let date = historyEnd {
+                            Text("统计至 \(date) UTC").fixedSize()
+                        }
+                    }
+                    .font(.caption2)
+                }
             }
-            .padding(.bottom, range == .percent ? 0 : 16)
+            .padding(.bottom, range == .percent || archiveMessage != nil || historyEnd != nil ? 0 : 16)
 
             if range == .percent {
                 MorningQuotaChart(days: morningHistory, note: morningHistoryNote)
-            } else if visibleHistory.isEmpty {
+            } else if plot.points.isEmpty {
                 Text("服务端暂未返回每日 Token 数据")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 85)
-            } else {
-                Chart(visibleHistory) { bucket in
-                    if let date = bucket.date {
-                        LineMark(
-                            x: .value("日期", date, unit: .day),
-                            y: .value("Token", bucket.tokens)
-                        )
-                        .foregroundStyle(UsagePalette.blue.opacity(0.78))
-                        .lineStyle(.init(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                    .frame(maxWidth: .infinity, minHeight: 54)
+            } else if let first = plot.points.first?.date, let last = plot.points.last?.date {
+                let padding = UsageHistoryPlot.halfDay
+                Chart(plot.points) { point in
+                    LineMark(
+                        x: .value("日期", point.date),
+                        y: .value("Token", point.bucket.tokens),
+                        series: .value("连续日期段", point.segment)
+                    )
+                    .foregroundStyle(UsagePalette.blue.opacity(0.78))
+                    .lineStyle(.init(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
 
-                        if selectedBucket?.id == bucket.id {
-                            PointMark(
-                                x: .value("日期", date, unit: .day),
-                                y: .value("Token", bucket.tokens)
-                            )
-                            .symbolSize(72)
-                            .foregroundStyle(UsagePalette.blue)
+                    if point.isolated || selectedBucket?.id == point.id {
+                        PointMark(
+                            x: .value("日期", point.date),
+                            y: .value("Token", point.bucket.tokens)
+                        )
+                        .symbolSize(72)
+                        .foregroundStyle(UsagePalette.blue)
+                    }
+                }
+                .chartXScale(domain: first.addingTimeInterval(-padding)...last.addingTimeInterval(padding))
+                .chartXAxis {
+                    if plot.points.count == 1, let bucket = plot.points.first?.bucket {
+                        AxisMarks(values: [first]) { _ in
+                            AxisValueLabel(anchor: .top) { Text(bucket.startDate).fixedSize() }
                         }
+                    } else {
+                        AxisMarks()
                     }
                 }
                 .chartYAxis {
-                    AxisMarks(position: .leading) { value in
+                    AxisMarks(position: .leading, values: .automatic(desiredCount: chartHeight < 75 ? 2 : 4)) { value in
                         AxisGridLine().foregroundStyle(.secondary.opacity(0.12))
                         AxisValueLabel {
                             if let count = value.as(Int64.self) {
@@ -887,22 +892,17 @@ private struct UsageHistoryCard: View {
                                 switch phase {
                                 case .active(let location):
                                     let plotOrigin = geometry[proxy.plotAreaFrame].origin
-                                    guard let date = proxy.value(
-                                        atX: location.x - plotOrigin.x,
-                                        as: Date.self
-                                    ), let bucket = nearestBucket(to: date) else { return }
-
-                                    // 指针每移动一个像素都会触发悬停事件；只有最近日期变化时才更新状态，
-                                    // 可以保持图表响应流畅。
-                                    if selectedBucketID != bucket.id {
+                                    let date: Date? = proxy.value(atX: location.x - plotOrigin.x)
+                                    let bucket = date.flatMap { plot.bucket(at: $0) }
+                                    if selectedBucket?.id != bucket?.id {
                                         var transaction = Transaction()
                                         transaction.animation = nil
                                         withTransaction(transaction) {
-                                            selectedBucketID = bucket.id
+                                            selectedBucket = bucket
                                         }
                                     }
                                 case .ended:
-                                    selectedBucketID = nil
+                                    selectedBucket = nil
                                 }
                             }
 
@@ -924,6 +924,7 @@ private struct UsageHistoryCard: View {
                     }
                 }
                 .transaction { $0.animation = nil }
+                .environment(\.timeZone, TimeZone(secondsFromGMT: 0)!)
                 .frame(height: chartHeight)
             }
 
@@ -933,6 +934,7 @@ private struct UsageHistoryCard: View {
             UsageCalculationDetailSheet(
                 sevenDayCalculation: sevenDayCalculation,
                 thirtyDayCalculation: thirtyDayCalculation,
+                snapshotDay: snapshotDay,
                 preferredHeight: detailsSheetHeight
             )
         }
@@ -951,7 +953,7 @@ private struct UsageHistoryCard: View {
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
-        .disabled(archiveStatus == .verifying)
+        .disabled(archiveStatus.inProgress)
         .help("核验本地历史与 Codex 已结束日期")
     }
 
@@ -994,7 +996,7 @@ private struct UsageSummaryMetric: View {
                 .foregroundStyle(accent ? UsagePalette.blue : .primary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .help(accent ? "1d 从北京时间 00:00 起累计这台电脑的用量。" : "按最近完整日数据滚动汇总。")
+        .help(accent ? "1d 从北京时间 00:00 起累计这台电脑的用量。" : "按有记录的最新 UTC 日向前汇总，快照当日使用本机统计。")
     }
 }
 
@@ -1027,6 +1029,7 @@ private struct ChartHoverTooltip: View {
 private struct UsageCalculationDetailSheet: View {
     let sevenDayCalculation: UsageWindowCalculation
     let thirtyDayCalculation: UsageWindowCalculation
+    let snapshotDay: String
     let preferredHeight: CGFloat
     @Environment(\.dismiss) private var dismiss
     @State private var selectedDays = 7
@@ -1074,7 +1077,7 @@ private struct UsageCalculationDetailSheet: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(bucket.startDate)
                                     .font(.subheadline.monospacedDigit())
-                                Text(sourceDescription(for: bucket))
+                                Text(bucket.sourceDescription(snapshotDay: snapshotDay))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -1103,7 +1106,7 @@ private struct UsageCalculationDetailSheet: View {
                 Text("\(selectedDays)d 消耗合计")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(calculation.totalTokens?.millionTokenCount ?? "--")
+                Text(calculation.displayedTotal?.millionTokenCount ?? "--")
                     .font(.title3.weight(.bold).monospacedDigit())
                     .foregroundStyle(UsagePalette.blue)
             }
@@ -1119,13 +1122,6 @@ private struct UsageCalculationDetailSheet: View {
             return "暂无日期范围"
         }
         return "\(startDate) 至 \(endDate)（含首尾）"
-    }
-
-    private func sourceDescription(for bucket: DailyUsageBucket) -> String {
-        if bucket.startDate == DailyUsageBucket.utcDayKey() {
-            return "今日 · 本机实时统计"
-        }
-        return "已结束日 · Codex 最终数据"
     }
 }
 
@@ -1151,6 +1147,7 @@ enum UsagePalette {
     static let quotaDeepRed = Color(red: 0.725, green: 0.176, blue: 0.259)
     static let warning = Color(red: 1.0, green: 0.66, blue: 0.20)
     static let danger = Color(red: 0.96, green: 0.31, blue: 0.31)
+    static let dangerText = Color(red: 1.0, green: 0.59, blue: 0.58)
     static let success = Color(red: 0.20, green: 0.85, blue: 0.46)
 }
 
@@ -1160,7 +1157,7 @@ private struct ErrorBanner: View {
     var body: some View {
         Label(message, systemImage: "exclamationmark.triangle.fill")
             .font(.caption)
-            .foregroundStyle(UsagePalette.danger)
+            .foregroundStyle(UsagePalette.dangerText)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
             .background(UsagePalette.danger.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
